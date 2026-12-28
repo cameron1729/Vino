@@ -28,10 +28,13 @@ use rusb::ffi::{
 };
 use rusb::{Context, DeviceHandle, UsbContext};
 use std::collections::VecDeque;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::raw::{c_int, c_uint, c_void};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+mod daily;
 
 /// Depth of the EP 0x84 read queue kept perpetually posted to the kernel.
 const RECV_QUEUE_DEPTH: usize = 4;
@@ -67,6 +70,9 @@ pub struct Dock {
     /// `handle`/`ctx`. See the 2026-07-12 teardown-crash fix.
     ep84: Mutex<AsyncIn>,
     handle: DeviceHandle<Context>,
+    /// libusb borrows a wrapped descriptor until the handle closes. Keep
+    /// this after the handle so all transfers and interface releases finish first.
+    _inherited_usb: Option<OwnedFd>,
     ctx: Context,
     pub timeout: Duration,
     /// Serialises host→dock bulk OUT (EP 0x02) — libusb sync bulk is thread-safe
@@ -291,9 +297,10 @@ impl Drop for AsyncIn {
             // (returns NOT_FOUND if not in flight); ignore the result.
             unsafe { libusb_cancel_transfer(t) };
         }
-        // Drain callbacks so no transfer is still owned by libusb before we free.
-        let deadline = Instant::now() + Duration::from_millis(500);
-        while self.shared.inflight.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+        // As with AsyncOut, only callbacks release libusb's ownership. A
+        // timeout here would free the buffers and callback state too early.
+        // The supervisor can stop a stuck worker without reusing its memory.
+        while self.shared.inflight.load(Ordering::Acquire) > 0 {
             pump_events(self.ctx, Duration::from_millis(20));
         }
         for &t in &self.transfers {
@@ -593,6 +600,11 @@ impl Dock {
     pub fn open(
         mut place: impl FnMut(Option<Family>, u16) -> Option<Placement>,
     ) -> Result<Self, Error> {
+        if std::env::var_os("VINO_DAILY").is_some() {
+            return Err(Error::UnsafeDevice(
+                "daily operation requires the selected Ella dock".into(),
+            ));
+        }
         let ctx = Context::new().map_err(map_err)?;
 
         let find_open = |ctx: &Context| -> Result<(DeviceHandle<Context>, u16), Error> {
@@ -701,6 +713,7 @@ impl Dock {
         Ok(Self {
             video_out: Mutex::new(video_out),
             handle,
+            _inherited_usb: None,
             ctx,
             timeout: Duration::from_millis(2000),
             ep84: Mutex::new(ep84),
@@ -718,15 +731,29 @@ impl Dock {
     /// `port` is a Linux physical USB path (e.g. `8-1.2`), not a volatile device address.
     pub fn open_ella_at(port: &str, placement: Placement) -> Result<Self, Error> {
         let (bus, ports) = parse_port(port)?;
-        let ctx = Context::new().map_err(map_err)?;
-        let devices = ctx.devices().map_err(map_err)?;
-        let mut matches = devices
-            .iter()
-            .filter(|d| d.bus_number() == bus && d.port_numbers().ok().as_ref() == Some(&ports));
-        let device = matches.next().ok_or(Error::DeviceNotFound)?;
-        if matches.next().is_some() {
-            return Err(Error::UnsafeDevice("ambiguous physical USB path".into()));
+        let inherited = daily::inherited_usb(bus, &ports)?;
+        if inherited.is_some() {
+            // The daily worker only ever uses the broker's usbfs descriptor.
+            // Disable enumeration before creating its first libusb context.
+            rusb::disable_device_discovery()?;
         }
+        let ctx = Context::new().map_err(map_err)?;
+        let (device, wrapped) = if let Some(fd) = &inherited {
+            // SAFETY: this is a verified usbfs descriptor. On error the
+            // handle drops before inherited. On success Dock keeps that order.
+            let handle = unsafe { ctx.open_device_with_fd(fd.as_raw_fd()) }?;
+            (handle.device(), Some(handle))
+        } else {
+            let devices = ctx.devices().map_err(map_err)?;
+            let mut matches = devices.iter().filter(|d| {
+                d.bus_number() == bus && d.port_numbers().ok().as_ref() == Some(&ports)
+            });
+            let device = matches.next().ok_or(Error::DeviceNotFound)?;
+            if matches.next().is_some() {
+                return Err(Error::UnsafeDevice("ambiguous physical USB path".into()));
+            }
+            (device, None)
+        };
         let descriptor = device.device_descriptor().map_err(map_err)?;
         if descriptor.vendor_id() != VID || descriptor.product_id() != 0x4307 {
             return Err(Error::UnsafeDevice("expected 17e9:4307".into()));
@@ -760,7 +787,10 @@ impl Dock {
                 "placement is not an Ella display profile".into(),
             ));
         }
-        let handle = device.open().map_err(map_err)?;
+        let handle = match wrapped {
+            Some(handle) => handle,
+            None => device.open().map_err(map_err)?,
+        };
         let identity = read_identity(&handle)
             .filter(|id| id.family() == Some(Family::Ella))
             .ok_or_else(|| Error::UnsafeDevice("missing or non-Ella identity descriptor".into()))?;
@@ -791,6 +821,7 @@ impl Dock {
             video_out: Mutex::new(video_out),
             ep84: Mutex::new(ep84),
             handle,
+            _inherited_usb: inherited,
             ctx,
             timeout: Duration::from_secs(2),
             out_lock: Mutex::new(()),
@@ -1117,14 +1148,22 @@ impl Dock {
         }
     }
 
+    /// Dispatch ready USB completions without waiting or submitting a command.
+    pub fn poll_events(&self) -> Result<(), Error> {
+        match self.ctx.handle_events(Some(Duration::ZERO)) {
+            Ok(()) | Err(rusb::Error::Interrupted) => Ok(()),
+            Err(error) => Err(map_err(error)),
+        }
+    }
+
     /// Read one frame from EP 0x84 using the persistent read queue. Uses the
     /// default timeout.
     pub fn recv_frame_raw(&self, max_len: usize) -> Result<Vec<u8>, Error> {
         self.recv_frame_raw_timeout(max_len, self.timeout)
     }
 
-    /// Read one frame from EP 0x84 with an explicit timeout. The async pool keeps
-    /// `RECV_QUEUE_DEPTH` URBs posted so the dock always has a waiting buffer.
+    /// Read one frame from EP 0x84. A zero timeout only checks the callback
+    /// queue. Call [`Self::poll_events`] to service libusb on an idle link.
     pub fn recv_frame_raw_timeout(
         &self,
         _max_len: usize,
