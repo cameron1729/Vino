@@ -1,5 +1,31 @@
 # Vino upstream workspace
 
+> [!WARNING]
+> **Vino GPU prototype — 100% AI-generated. NO HUMAN HAS READ OR REVIEWED THE CODE.**
+>
+> This warning covers the changes on the GPU branch. The original Vino code
+> predates this work. I've only used the prototype on my own laptop. Both
+> monitors feel smooth and the fans are much quieter.
+>
+> The experimental installer runs as root and installs a modified kernel
+> module. A failure could leave you without external displays or interrupt
+> your session. Review the code and the
+> [recovery steps](https://github.com/cameron1729/Vino/blob/gpu-encoder-prototype/docs/gpu-daily.md#stop-and-recover)
+> before running it.
+
+## Looking for the GPU display driver?
+
+Start on [`gpu-encoder-prototype`](https://github.com/cameron1729/Vino/tree/gpu-encoder-prototype).
+It uses Vulkan to copy, compare and encode desktop pixels for a DisplayLink
+Ella dock. I've used it with a Radeon 780M, KDE on X11 and two external
+1080p 60 Hz monitors.
+
+- [Daily use, setup and recovery](https://github.com/cameron1729/Vino/blob/gpu-encoder-prototype/docs/gpu-daily.md)
+- [Test results and limitations](https://github.com/cameron1729/Vino/blob/gpu-encoder-prototype/docs/gpu-shared-capture.md)
+- [Companion EVDI kernel changes](https://github.com/cameron1729/evdi/tree/gpu-shared-capture)
+
+## Original Vino workspace
+
 This repository is the review and reproducibility workspace for Vino, a Rust
 DRM/KMS driver for DisplayLink DL3 USB display devices. It contains the working
 kernel tree, the Revdi/Chimera source, generated kernel patches, protocol and
