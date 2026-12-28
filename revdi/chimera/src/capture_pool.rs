@@ -15,7 +15,9 @@ static NEXT_POOL: AtomicU64 = AtomicU64::new(1);
 /// Stable, mapped storage owned for the entire lifetime of this object.
 ///
 /// # Safety
-/// The pointer must address `len()` initialized, writable bytes and remain stable until drop.
+/// The pointer must address `len()` writable bytes and remain stable until drop.
+/// Storage may be uninitialised on handoff. [`CapturePool::new`] clears the entire
+/// padded frame before any pixel access. No other owner may read uninitialised bytes.
 /// The allocation must not be supplied to another pool or accessed independently of this
 /// pool's leases. GPU reads are allowed only while retaining the corresponding `FrameLease`.
 /// Dropping the object must keep any parent GPU device alive until its allocation is released.
@@ -62,10 +64,52 @@ impl Span {
     }
 }
 
+// A zero count or a whole image needs no row bookkeeping. Only intermediate
+// counts use the spans. Keep their allocation for the next partial update.
+#[derive(Default)]
+struct Stale {
+    pixels: usize,
+    rows: Vec<Span>,
+}
+
+type ClippedRect = (usize, usize, usize, usize);
+
+impl Stale {
+    fn include(&mut self, damage: &[ClippedRect], width: usize, height: usize) {
+        if self.pixels == width * height {
+            return;
+        }
+        if self.pixels == 0 {
+            self.rows.clear();
+            self.rows.resize(height, Span::default());
+        }
+        for &(left, right, top, bottom) in damage {
+            for span in &mut self.rows[top..bottom] {
+                let before = span.right - span.left;
+                span.include(left, right);
+                self.pixels += span.right - span.left - before;
+            }
+        }
+    }
+
+    fn row(&self, y: usize, width: usize, height: usize) -> Span {
+        if self.pixels == width * height {
+            Span {
+                left: 0,
+                right: width,
+            }
+        } else if self.pixels == 0 {
+            Span::default()
+        } else {
+            self.rows[y]
+        }
+    }
+}
+
 struct SlotState {
     readers: usize,
     writing: bool,
-    stale: Vec<Span>,
+    stale: Stale,
 }
 struct State {
     slots: Vec<SlotState>,
@@ -138,7 +182,7 @@ impl CapturePool {
                     .map(|_| SlotState {
                         readers: 0,
                         writing: false,
-                        stale: vec![Span::default(); height],
+                        stale: Stale::default(),
                     })
                     .collect(),
                 baseline: None,
@@ -164,6 +208,18 @@ impl CapturePool {
         self.lock().stats
     }
 
+    /// A reopened connector reuses its Vulkan registrations but none of
+    /// its old pixels. The previous capture owner must already have exited.
+    #[cfg(all(feature = "live", feature = "revdi"))]
+    pub(crate) fn reset_connection(&self) -> Result<(), String> {
+        let mut state = self.lock();
+        if state.writer || state.slots.iter().any(|s| s.readers > 0) {
+            return Err("previous connector still owns capture buffers".into());
+        }
+        state.baseline = None;
+        Ok(())
+    }
+
     /// Registration retains storage ownership but does not grant permission to write.
     /// Only a `WriteLease` for this slot permits a synchronous EVDI grab.
     pub(crate) fn storage(&self, slot: usize) -> Arc<dyn CaptureStorage> {
@@ -179,25 +235,22 @@ impl CapturePool {
             .filter(|&i| {
                 !state.slots[i].writing && state.slots[i].readers == 0 && state.baseline != Some(i)
             })
-            .min_by_key(|&i| {
-                state.slots[i]
-                    .stale
-                    .iter()
-                    .map(|s| s.right - s.left)
-                    .sum::<usize>()
-            });
+            .min_by_key(|&i| state.slots[i].stale.pixels);
         let Some(slot) = slot else {
             state.stats.exhaustions += 1;
             return Err("capture pool exhausted: too many retained frame leases".into());
         };
-        let initializing = state.baseline.is_none();
         state.writer = true;
         state.slots[slot].writing = true;
+        // The sole writer pins the baseline and owns this slot's repair
+        // metadata until publication or drop. Neither needs a second lock.
         Ok(WriteLease {
             pool: Arc::clone(self),
             slot,
             active: true,
-            initialized: initializing.then(|| vec![0; (self.width * self.height).div_ceil(64)]),
+            baseline: state.baseline,
+            stale: std::mem::take(&mut state.slots[slot].stale),
+            initialized: Vec::new(),
             initialized_count: 0,
         })
     }
@@ -240,10 +293,41 @@ pub struct WriteLease {
     pool: Arc<CapturePool>,
     slot: usize,
     active: bool,
-    initialized: Option<Vec<u64>>,
+    baseline: Option<usize>,
+    stale: Stale,
+    initialized: Vec<u64>,
     initialized_count: usize,
 }
 impl WriteLease {
+    /// Borrow the last complete snapshot for exact GPU comparison. An active
+    /// writer pins this baseline. The returned lease also protects it if the
+    /// caller drops or completes the writer before the read has finished.
+    pub fn baseline_frame(&self) -> Option<FrameLease> {
+        if !self.active {
+            return None;
+        }
+        let slot = self.baseline?;
+        let mut state = self.pool.lock();
+        debug_assert_eq!(state.baseline, Some(slot));
+        debug_assert!(!state.slots[slot].writing);
+        state.slots[slot].readers += 1;
+        Some(FrameLease {
+            pool: Arc::clone(&self.pool),
+            slot,
+        })
+    }
+
+    /// Keep the pending EVDI buffer reservation, but require complete coverage
+    /// after wake. A partial grab must never inherit pixels from before sleep.
+    #[cfg(all(feature = "live", feature = "revdi"))]
+    pub(crate) fn require_fresh_pixels(&mut self) {
+        debug_assert!(self.active);
+        self.pool.lock().baseline = None;
+        self.baseline = None;
+        self.initialized.clear();
+        self.initialized_count = 0;
+    }
+
     pub fn pool_id(&self) -> u64 {
         self.pool.id
     }
@@ -275,58 +359,56 @@ impl WriteLease {
         if damage.len() > 16 {
             return Err("capture supplied more than sixteen damage rectangles".into());
         }
-        let mut rectangles = Vec::with_capacity(damage.len());
+        let width = self.pool.width;
+        let height = self.pool.height;
+        // A single covering rectangle proves full coverage, even on the
+        // first grab or after wake. No bitmap, row scan or repair is needed.
+        if damage
+            .iter()
+            .any(|r| r.x1 <= 0 && r.y1 <= 0 && r.x2 >= width as i32 && r.y2 >= height as i32)
+        {
+            return Ok(Some(self.publish(None, 0, started)));
+        }
+        let mut clipped = [(0, 0, 0, 0); 16];
+        let mut count = 0;
         for rect in damage {
-            let left = rect.x1.clamp(0, self.pool.width as i32) as usize;
-            let right = rect.x2.clamp(0, self.pool.width as i32) as usize;
-            let top = rect.y1.clamp(0, self.pool.height as i32) as usize;
-            let bottom = rect.y2.clamp(0, self.pool.height as i32) as usize;
+            let left = rect.x1.clamp(0, width as i32) as usize;
+            let right = rect.x2.clamp(0, width as i32) as usize;
+            let top = rect.y1.clamp(0, height as i32) as usize;
+            let bottom = rect.y2.clamp(0, height as i32) as usize;
             if left < right && top < bottom {
-                rectangles.push((left, right, top, bottom));
+                clipped[count] = (left, right, top, bottom);
+                count += 1;
             }
         }
-        if rectangles.is_empty() {
+        if count == 0 {
             return Ok(None);
         }
-        rectangles.sort_unstable();
-        let full = rectangles.iter().any(|&(left, right, top, bottom)| {
-            left == 0 && right == self.pool.width && top == 0 && bottom == self.pool.height
-        });
-        let first = self.initialized.is_some();
-        if let Some(bits) = self.initialized.as_mut() {
-            if full {
-                self.initialized_count = self.pool.width * self.pool.height;
-            } else {
-                for &(left, right, top, bottom) in &rectangles {
-                    for y in top..bottom {
-                        for pixel in y * self.pool.width + left..y * self.pool.width + right {
-                            let mask = 1_u64 << (pixel % 64);
-                            self.initialized_count += usize::from(bits[pixel / 64] & mask == 0);
-                            bits[pixel / 64] |= mask;
-                        }
+        let rectangles = &mut clipped[..count];
+        let Some(baseline) = self.baseline else {
+            let bits = &mut self.initialized;
+            bits.resize((width * height).div_ceil(64), 0);
+            for &(left, right, top, bottom) in rectangles.iter() {
+                for y in top..bottom {
+                    for pixel in y * width + left..y * width + right {
+                        let mask = 1_u64 << (pixel % 64);
+                        self.initialized_count += usize::from(bits[pixel / 64] & mask == 0);
+                        bits[pixel / 64] |= mask;
                     }
                 }
             }
-            if self.initialized_count != self.pool.width * self.pool.height {
+            if self.initialized_count != width * height {
                 return Ok(None);
             }
-        }
-        let (baseline, stale) = {
-            let state = self.pool.lock();
-            (
-                state.baseline,
-                if full {
-                    Vec::new()
-                } else {
-                    state.slots[self.slot].stale.clone()
-                },
-            )
+            return Ok(Some(self.publish(None, 0, started)));
         };
+        rectangles.sort_unstable();
         let mut repaired = 0_u64;
-        if let Some(baseline) = baseline {
+        if self.stale.pixels != 0 {
             let source = self.pool.storage[baseline].mapped_ptr();
             let target = self.pool.storage[self.slot].mapped_ptr();
-            for (y, span) in stale.iter().enumerate() {
+            for y in 0..height {
+                let span = self.stale.row(y, width, height);
                 let mut left = span.left;
                 let mut copy = |a: usize, b: usize| {
                     if a < b {
@@ -345,7 +427,7 @@ impl WriteLease {
                     }
                 };
                 // Rectangles are sorted by x, so subtraction needs no per-row allocation.
-                for &(a, b, top, bottom) in &rectangles {
+                for &(a, b, top, bottom) in rectangles.iter() {
                     if y < top || y >= bottom {
                         continue;
                     }
@@ -360,21 +442,26 @@ impl WriteLease {
                 copy(left, span.right);
             }
         }
+        Ok(Some(self.publish(Some(rectangles), repaired, started)))
+    }
+
+    /// None means every visible pixel was supplied by the producer.
+    fn publish(
+        &mut self,
+        partial: Option<&[ClippedRect]>,
+        repaired: u64,
+        started: Instant,
+    ) -> FrameLease {
         let mut state = self.pool.lock();
         for (i, slot) in state.slots.iter_mut().enumerate() {
             if i == self.slot {
-                slot.stale.fill(Span::default());
-            } else if first || full {
-                slot.stale.fill(Span {
-                    left: 0,
-                    right: self.pool.width,
-                });
+                slot.stale = std::mem::take(&mut self.stale);
+                slot.stale.pixels = 0;
+            } else if let Some(damage) = partial {
+                slot.stale
+                    .include(damage, self.pool.width, self.pool.height);
             } else {
-                for &(left, right, top, bottom) in &rectangles {
-                    for span in &mut slot.stale[top..bottom] {
-                        span.include(left, right);
-                    }
-                }
+                slot.stale.pixels = self.pool.width * self.pool.height;
             }
         }
         state.slots[self.slot].writing = false;
@@ -388,10 +475,10 @@ impl WriteLease {
             .peak_leases
             .max(state.slots.iter().map(|s| s.readers as u64).sum());
         self.active = false;
-        Ok(Some(FrameLease {
+        FrameLease {
             pool: Arc::clone(&self.pool),
             slot: self.slot,
-        }))
+        }
     }
 }
 impl Drop for WriteLease {
@@ -401,10 +488,8 @@ impl Drop for WriteLease {
             state.slots[self.slot].writing = false;
             state.writer = false;
             // A failed/abandoned grab may have changed unreported pixels.
-            state.slots[self.slot].stale.fill(Span {
-                left: 0,
-                right: self.pool.width,
-            });
+            self.stale.pixels = self.pool.width * self.pool.height;
+            state.slots[self.slot].stale = std::mem::take(&mut self.stale);
         }
     }
 }
@@ -440,8 +525,75 @@ mod tests {
         }
         .unwrap()
     }
+    #[test]
+    #[cfg(all(feature = "live", feature = "revdi"))]
+    fn reconnect_waits_for_all_owners_and_discards_the_previous_baseline() {
+        let pool = pool();
+        let mut writer = pool.acquire().unwrap();
+        assert!(pool.reset_connection().is_err());
+        writer.pixels_mut().fill(77);
+        let image = writer.complete_grab(&[rect(0, 0, 16, 9)]).unwrap().unwrap();
+        assert!(pool.reset_connection().is_err());
+        drop(image);
+        pool.reset_connection().unwrap();
+        let mut next = pool.acquire().unwrap();
+        next.pixels_mut()[..64].fill(22);
+        assert!(next.complete_grab(&[rect(0, 0, 16, 1)]).unwrap().is_none());
+        next.pixels_mut()[64..64 * 9].fill(33);
+        let new = next.complete_grab(&[rect(0, 1, 16, 9)]).unwrap().unwrap();
+        assert!(new.pixels()[..64].iter().all(|b| *b == 22));
+        assert!(new.pixels()[64..64 * 9].iter().all(|b| *b == 33));
+        assert_eq!(pool.stats().repair_bytes, 0);
+    }
+
+    #[test]
+    #[cfg(all(feature = "live", feature = "revdi"))]
+    fn wake_cannot_repair_new_regions_from_a_pre_sleep_frame() {
+        let pool = pool();
+        let mut writer = pool.acquire().unwrap();
+        writer.pixels_mut().fill(77);
+        let old = writer.complete_grab(&[rect(0, 0, 16, 9)]).unwrap().unwrap();
+        let mut next = pool.acquire().unwrap();
+        let id = next.slot_id();
+        next.require_fresh_pixels();
+        next.pixels_mut()[..64 * 4].fill(11);
+        assert!(next.complete_grab(&[rect(0, 0, 16, 4)]).unwrap().is_none());
+        next.require_fresh_pixels();
+        next.pixels_mut()[64 * 4..64 * 9].fill(22);
+        assert!(next.complete_grab(&[rect(0, 4, 16, 9)]).unwrap().is_none());
+        next.pixels_mut()[..64 * 4].fill(22);
+        let new = next.complete_grab(&[rect(0, 0, 16, 4)]).unwrap().unwrap();
+        assert_eq!(new.slot_id(), id);
+        assert!(new.pixels()[..64 * 9].iter().all(|b| *b == 22));
+        assert!(old.pixels()[..64 * 9].iter().all(|b| *b == 77));
+        assert_eq!(pool.stats().repair_bytes, 0);
+    }
+
     fn rect(x1: i32, y1: i32, x2: i32, y2: i32) -> CaptureRect {
         CaptureRect { x1, y1, x2, y2 }
+    }
+
+    #[test]
+    fn comparison_baseline_tracks_only_completed_frames_and_stays_pinned() {
+        let pool = pool();
+        let full = [rect(0, 0, 16, 9)];
+        let mut writer = pool.acquire().unwrap();
+        assert!(writer.baseline_frame().is_none());
+        writer.pixels_mut().fill(13);
+        drop(writer.complete_grab(&full).unwrap().unwrap());
+        assert!(writer.baseline_frame().is_none());
+        let mut skipped = pool.acquire().unwrap();
+        skipped.pixels_mut().fill(44);
+        let prior = skipped.baseline_frame().unwrap();
+        drop(skipped);
+        let mut next = pool.acquire().unwrap();
+        assert_eq!(next.baseline_frame().unwrap().slot_id(), prior.slot_id());
+        next.pixels_mut().fill(59);
+        drop(next.complete_grab(&full).unwrap().unwrap());
+        let writer = pool.acquire().unwrap();
+        assert_ne!(writer.slot_id(), prior.slot_id());
+        assert_eq!(writer.baseline_frame().unwrap().pixels()[0], 59);
+        assert_eq!(prior.pixels()[0], 13);
     }
     fn update(
         pool: &Arc<CapturePool>,
@@ -481,6 +633,86 @@ mod tests {
         }
         assert_eq!(frame.pixels(), truth);
         assert!(frame.pixels()[16 * 9 * 4..].iter().all(|&v| v == 0));
+    }
+
+    #[test]
+    fn full_frames_need_neither_coverage_bitmap_nor_stale_rows() {
+        let pool = pool();
+        for n in 1..=32 {
+            let mut writer = pool.acquire().unwrap();
+            let index = writer.slot;
+            assert_eq!(writer.initialized.capacity(), 0);
+            writer.pixels_mut()[..64 * 9].fill(n);
+            let frame = writer
+                .complete_grab(&[rect(0, 0, 2, 1), rect(-1, -1, 17, 10)])
+                .unwrap()
+                .unwrap();
+            assert_eq!(writer.initialized.capacity(), 0);
+            assert!(frame.pixels()[..64 * 9].iter().all(|&b| b == n));
+            assert!(frame.pixels()[64 * 9..].iter().all(|&b| b == 0));
+            let state = pool.lock();
+            for (i, slot) in state.slots.iter().enumerate() {
+                assert_eq!(slot.stale.rows.capacity(), 0);
+                assert_eq!(slot.stale.pixels, if index == i { 0 } else { 16 * 9 });
+            }
+        }
+        assert_eq!(pool.stats().repair_bytes, 0);
+    }
+
+    #[test]
+    fn returning_to_partial_damage_reuses_rows_and_repairs_abandoned_writes() {
+        let pool = pool();
+        let mut truth = vec![0; 16 * 16 * 4];
+        let full = [rect(0, 0, 16, 9)];
+        let patch = [rect(1, 3, 3, 4), rect(2, 3, 5, 4)];
+        drop(update(&pool, &mut truth, &full, 1));
+        drop(update(&pool, &mut truth, &patch, 2));
+        // The previous baseline is now the cheapest slot. Its two
+        // overlapping rectangles must count the four stale pixels once.
+        let mut bad = pool.acquire().unwrap();
+        assert_eq!(bad.stale.pixels, 4);
+        let reused = bad.slot;
+        let rows = bad.stale.rows.as_ptr();
+        bad.pixels_mut()[..64 * 9].fill(99);
+        drop(bad);
+        let repaired = update(&pool, &mut truth, &[rect(5, 6, 6, 7)], 3);
+        assert_eq!(repaired.slot_id() as usize, reused);
+        assert_eq!(pool.stats().repair_bytes, ((16 * 9 - 4) + (16 * 9 - 1)) * 4);
+        drop(repaired);
+
+        // Rotate through complete frames, then start tracking partial
+        // changes again. The old spans must contribute no stale pixels.
+        drop(update(&pool, &mut truth, &full, 4));
+        drop(update(&pool, &mut truth, &full, 5));
+        drop(update(&pool, &mut truth, &[rect(7, 8, 8, 9)], 6));
+        let state = pool.lock();
+        let stale = &state.slots[reused].stale;
+        assert_eq!(stale.pixels, 1);
+        assert_eq!(stale.rows.as_ptr(), rows);
+        assert_eq!(stale.rows[3].right, 0);
+    }
+
+    #[test]
+    #[cfg(all(feature = "live", feature = "revdi"))]
+    fn full_wake_overrides_incomplete_coverage_without_inheriting_pre_sleep_pixels() {
+        let pool = pool();
+        let mut truth = vec![0; 16 * 16 * 4];
+        let old = update(&pool, &mut truth, &[rect(0, 0, 16, 9)], 7);
+        let mut writer = pool.acquire().unwrap();
+        writer.require_fresh_pixels();
+        assert_eq!(writer.initialized.capacity(), 0);
+        assert!(writer
+            .complete_grab(&[rect(0, 0, 15, 9)])
+            .unwrap()
+            .is_none());
+        writer.pixels_mut()[..64 * 9].fill(9);
+        let new = writer.complete_grab(&[rect(0, 0, 16, 9)]).unwrap().unwrap();
+        assert_eq!(pool.stats().repair_bytes, 0);
+        assert_eq!(old.pixels(), truth);
+        truth[..64 * 9].fill(9);
+        assert_eq!(new.pixels(), truth);
+        drop(update(&pool, &mut truth, &[rect(2, 2, 4, 4)], 8));
+        assert_eq!(pool.stats().repair_bytes, (16 * 9 - 4) * 4);
     }
 
     #[test]

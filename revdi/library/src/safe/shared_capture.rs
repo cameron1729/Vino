@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 //! Experimental DMA-buf capture lease ABI. Consumers must wait for the producer
 //! fence, finish copying into private storage, and successfully finish the lease
-//! before publishing that private snapshot. Revocation invalidates the snapshot;
-//! the kernel retains source protection until outstanding GPU imports retire.
+//! before publishing that private snapshot. Revocation invalidates the snapshot.
+//! ABI 2 requires implicit synchronisation on the original AMDGPU allocation.
 
 use super::{Device, Error, Mode, BUFFER_ID};
 use crate::ffi;
@@ -10,7 +10,9 @@ use core::ffi::{c_int, c_ulong, c_void};
 use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
-const VERSION: u32 = 1;
+pub(crate) mod daily;
+
+const VERSION: u32 = 2;
 const XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
 const ACQUIRE: c_ulong = (3 << 30) | (80 << 16) | (b'd' as c_ulong) << 8 | 0x45;
 const RELEASE: c_ulong = (3 << 30) | (16 << 16) | (b'd' as c_ulong) << 8 | 0x46;
@@ -82,9 +84,10 @@ pub struct SharedFrameInfo {
 }
 
 /// Owned DMA-buf and producer-fence descriptors, with exclusive access to the
-/// associated Device until release. Lease validity is bounded to one second;
+/// associated Device until release. Lease validity is bounded to one second and
 /// expiry/revocation makes [`Self::finish`] fail and the copied frame unusable.
-/// After revocation, source protection may persist through GPU import teardown.
+/// The original file may be writable. Keep it private and use only as a source
+/// for GPU jobs that honour the original DMA-buf's implicit synchronisation.
 pub struct SharedFrameLease<'a> {
     device: &'a mut Device,
     dmabuf: OwnedFd,
@@ -100,7 +103,7 @@ impl SharedFrameLease<'_> {
     pub fn dmabuf(&self) -> BorrowedFd<'_> {
         self.dmabuf.as_fd()
     }
-    /// Always present, including a signaled sync_file when there were no writers.
+    /// Always present, including a signalled sync_file when there were no writers.
     pub fn ready_fence(&self) -> BorrowedFd<'_> {
         self.ready_fence.as_fd()
     }
@@ -126,6 +129,11 @@ impl Drop for SharedFrameLease<'_> {
 }
 
 impl Device {
+    fn broker(&self) -> Option<&OwnedFd> {
+        // SAFETY: the handle owns its channel until Device::drop.
+        unsafe { self.handle.as_ref() }.broker.as_ref()
+    }
+
     /// Select shared capture before CONNECT/mode selection, without registering
     /// a userspace framebuffer or allocating a full-screen RGB/XRGB vector.
     pub fn enable_shared_capture(&mut self) -> Result<(), Error> {
@@ -141,6 +149,21 @@ impl Device {
         Ok(())
     }
 
+    /// A ready shared update can be retried without waiting for another DRM
+    /// notification. After EAGAIN, callers should back off between attempts.
+    /// This leaves the notification available to [`Self::try_next_shared_frame`].
+    pub fn shared_retry_pending(&self) -> bool {
+        self.external_mode
+            && self.external_buffers.is_empty()
+            && self.update_pending
+            && *self
+                .state
+                .ready_buffer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                == Some(BUFFER_ID)
+    }
+
     /// Request the next shared framebuffer without invoking GRABPIX. EAGAIN from
     /// ACQUIRE retains the ready notification, allowing a later call to retry
     /// without issuing another compositor update request or losing its ACK.
@@ -151,7 +174,7 @@ impl Device {
         if !self.external_mode || !self.external_buffers.is_empty() {
             return Err(Error::ExternalBuffer);
         }
-        self.poll_events(Duration::ZERO);
+        self.poll_events(Duration::ZERO, None)?;
         let Some(mode) = self.mode else {
             return Ok(None);
         };
@@ -177,7 +200,7 @@ impl Device {
             if remaining.is_zero() {
                 return Ok(None);
             }
-            self.poll_events(remaining);
+            self.poll_events(remaining, None)?;
             // Mode changes revoke the old update. Request a fresh one next time.
             if !self.update_pending {
                 return Ok(None);
@@ -190,12 +213,15 @@ impl Device {
 
     fn acquire_shared(&mut self, mode: Mode) -> Result<Option<SharedFrameLease<'_>>, Error> {
         let mut output = AcquireFrame::default();
-        let result = unsafe {
-            shared_ioctl(
-                self.handle.as_ref().fd,
-                ACQUIRE,
-                (&mut output as *mut AcquireFrame).cast(),
-            )
+        let result = match self.broker() {
+            Some(socket) => daily::acquire(socket, &mut output),
+            None => unsafe {
+                shared_ioctl(
+                    self.handle.as_ref().fd,
+                    ACQUIRE,
+                    (&mut output as *mut AcquireFrame).cast(),
+                )
+            },
         };
         if let Err(errno) = result {
             // The kernel normally publishes no descriptors on failure. Still
@@ -299,8 +325,9 @@ fn take_descriptors(frame: &mut AcquireFrame) -> Result<(OwnedFd, OwnedFd), Erro
 }
 
 fn cleanup_output(device: &mut Device, frame: &mut AcquireFrame) -> Result<(), Error> {
-    // Keep fds owned until after release, deduplicating even malformed output.
-    let mut descriptors = Vec::with_capacity(2);
+    // Most EAGAIN retries have no descriptors. Keep any returned descriptors
+    // alive through release, deduplicating even malformed output.
+    let mut descriptors = [None, None];
     let raw = [
         std::mem::replace(&mut frame.dmabuf_fd, -1),
         std::mem::replace(&mut frame.ready_fence_fd, -1),
@@ -309,7 +336,7 @@ fn cleanup_output(device: &mut Device, frame: &mut AcquireFrame) -> Result<(), E
         if fd >= 0 && (index == 0 || fd != raw[0]) && unsafe { fcntl(fd, F_GETFD) } >= 0 {
             // SAFETY: still owned by this successful/partially returned output,
             // confirmed open and adopted once even when the kernel duplicated it.
-            descriptors.push(unsafe { OwnedFd::from_raw_fd(fd) });
+            descriptors[index] = Some(unsafe { OwnedFd::from_raw_fd(fd) });
         }
     }
     let token = std::mem::replace(&mut frame.token, 0);
@@ -323,6 +350,9 @@ fn cleanup_output(device: &mut Device, frame: &mut AcquireFrame) -> Result<(), E
 }
 
 fn release(device: &mut Device, token: u64) -> Result<(), Error> {
+    if let Some(socket) = device.broker() {
+        return daily::release(socket, token).map_err(Error::CaptureIoctl);
+    }
     let mut request = ReleaseFrame {
         token,
         flags: 0,
@@ -339,7 +369,7 @@ fn release(device: &mut Device, token: u64) -> Result<(), Error> {
 }
 
 /// Unlike the generic DRM helper, EAGAIN must escape to the capture loop rather
-/// than busy-spinning indefinitely while a previous producer fence is pending.
+/// than busy-spinning indefinitely on a busy reservation or absent frame.
 unsafe fn shared_ioctl(fd: c_int, request: c_ulong, argument: *mut c_void) -> Result<(), c_int> {
     #[cfg(test)]
     if let Some(result) = IOCTL_MOCK.with(|slot| {
@@ -370,7 +400,7 @@ thread_local! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::safe::EventState;
+    use crate::safe::{EventState, FD_TESTS};
     use std::{
         cell::{Cell, RefCell},
         io::{ErrorKind, Read},
@@ -405,9 +435,12 @@ mod tests {
     }
     fn device() -> Device {
         let context = Box::new(crate::evdi_device_context {
-            fd: -1,
+            fd: std::os::unix::net::UnixDatagram::unbound()
+                .unwrap()
+                .into_raw_fd(),
             buffer_to_update: 0,
             device_index: -1,
+            broker: None,
             cursor_events_enabled: Cell::new(true),
             frame_buffers: vec![],
         });
@@ -477,7 +510,7 @@ mod tests {
                 input.dmabuf_fd,
                 input.ready_fence_fd
             ),
-            (1, 0, -1, -1)
+            (2, 0, -1, -1)
         );
     }
 
@@ -486,7 +519,7 @@ mod tests {
         let good = output();
         assert!(validate_info(&good, mode()).is_ok());
         for alter in [
-            |f: &mut AcquireFrame| f.version = 2,
+            |f: &mut AcquireFrame| f.version = 1,
             |f: &mut AcquireFrame| f.flags = 1,
             |f: &mut AcquireFrame| f.reserved[1] = 1,
             |f: &mut AcquireFrame| f.token = 0,
@@ -513,7 +546,86 @@ mod tests {
     }
 
     #[test]
+    fn broker_owns_all_frame_ioctls_including_retry_and_bad_frame_cleanup() {
+        use daily::tests::{channels, read_request, reply};
+        use std::os::fd::AsRawFd;
+
+        let _guard = FD_TESTS.read().unwrap();
+        let (worker, broker) = channels();
+        let mut device = device();
+        // SAFETY: this fixture exclusively owns the live context.
+        unsafe { device.handle.as_mut() }.broker = Some(worker);
+        let _shared = mock(|_, _, _| panic!("worker must not acquire or release locally"));
+        let _updates = ffi::mock_ioctl(|_, op, _| {
+            assert_ne!(op, crate::uapi::ioctl_request_update());
+            Some(0)
+        });
+        reply(&broker, -1, None, &[], false);
+        device.enable_shared_capture().unwrap();
+        device.register_mode(mode());
+        reply(&broker, libc::EAGAIN, None, &[], false);
+        assert!(device
+            .try_next_shared_frame(Duration::ZERO)
+            .unwrap()
+            .is_none());
+        assert!(device.shared_retry_pending());
+        let (dma, mut pdma) = UnixStream::pair().unwrap();
+        let (fence, mut pfence) = UnixStream::pair().unwrap();
+        pdma.set_nonblocking(true).unwrap();
+        pfence.set_nonblocking(true).unwrap();
+        reply(
+            &broker,
+            0,
+            Some(output()),
+            &[dma.as_raw_fd(), fence.as_raw_fd()],
+            false,
+        );
+        drop((dma, fence));
+        let lease = device
+            .try_next_shared_frame(Duration::ZERO)
+            .unwrap()
+            .unwrap();
+        assert_eq!(lease.info().token, 42);
+        assert!(open(&mut pdma) && open(&mut pfence));
+        for fd in [lease.dmabuf(), lease.ready_fence()] {
+            assert_eq!(
+                unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) },
+                libc::FD_CLOEXEC
+            );
+        }
+        reply(&broker, 0, None, &[], false);
+        lease.finish().unwrap();
+        assert!(!open(&mut pdma) && !open(&mut pfence));
+        let release = [b"R".as_slice(), &42u64.to_ne_bytes()].concat();
+        assert_eq!(read_request(&broker), b"U");
+        assert_eq!(read_request(&broker), b"A");
+        assert_eq!(read_request(&broker), b"A");
+        assert_eq!(read_request(&broker), release);
+
+        // A deferred update must retain its event cookie. A malformed
+        // ACQUIRE with a token still needs a brokered RELEASE.
+        reply(&broker, 0, None, &[], false);
+        assert!(device
+            .try_next_shared_frame(Duration::ZERO)
+            .unwrap()
+            .is_none());
+        assert_eq!(read_request(&broker), b"U");
+        let cookie = unsafe { device.handle.as_ref() }.buffer_to_update;
+        assert_eq!(cookie, BUFFER_ID);
+        *device.state.ready_buffer.lock().unwrap() = Some(cookie);
+        reply(&broker, 0, Some(output()), &[], false);
+        reply(&broker, 0, None, &[], false);
+        assert!(matches!(
+            device.try_next_shared_frame(Duration::ZERO),
+            Err(Error::CaptureIoctl(libc::EPROTO))
+        ));
+        assert_eq!(read_request(&broker), b"A");
+        assert_eq!(read_request(&broker), release);
+    }
+
+    #[test]
     fn eagain_retains_ready_update_and_finish_releases_once() {
+        let _guard = FD_TESTS.read().unwrap();
         let requests = Rc::new(Cell::new(0));
         let _requests = request_mock(requests.clone(), true);
         let ((dma, fence), (mut pdma, mut pfence)) = descriptors();
@@ -550,6 +662,7 @@ mod tests {
             .is_none());
         assert!(device.update_pending);
         assert_eq!(requests.get(), 1);
+        assert!(device.shared_retry_pending());
         assert_eq!(*device.state.ready_buffer.lock().unwrap(), Some(BUFFER_ID));
         let lease = device
             .try_next_shared_frame(Duration::ZERO)
@@ -563,11 +676,13 @@ mod tests {
         assert!(!open(&mut pfence));
         assert_eq!(requests.get(), 1);
         assert!(!device.update_pending);
+        assert!(!device.shared_retry_pending());
         assert_eq!(*calls.borrow(), vec![ACQUIRE, ACQUIRE, RELEASE]);
     }
 
     #[test]
     fn delayed_ready_survives_timeout_and_drop_releases() {
+        let _guard = FD_TESTS.read().unwrap();
         let requests = Rc::new(Cell::new(0));
         let _requests = request_mock(requests.clone(), false);
         let ((dma, fence), (mut pdma, mut pfence)) = descriptors();
@@ -598,6 +713,7 @@ mod tests {
             .unwrap()
             .is_none());
         assert_eq!(requests.get(), 1);
+        assert!(!device.shared_retry_pending());
         *device.state.ready_buffer.lock().unwrap() = Some(BUFFER_ID);
         drop(
             device
@@ -613,6 +729,7 @@ mod tests {
 
     #[test]
     fn invalid_output_releases_guard_and_closes_both_fds() {
+        let _guard = FD_TESTS.read().unwrap();
         let requests = Rc::new(Cell::new(0));
         let _requests = request_mock(requests, true);
         let ((dma, fence), (mut pdma, mut pfence)) = descriptors();
@@ -646,6 +763,7 @@ mod tests {
 
     #[test]
     fn release_failure_is_reported_and_drop_retries_before_closing() {
+        let _guard = FD_TESTS.read().unwrap();
         let requests = Rc::new(Cell::new(0));
         let _requests = request_mock(requests, true);
         let ((dma, fence), (mut pdma, mut pfence)) = descriptors();
@@ -680,6 +798,7 @@ mod tests {
 
     #[test]
     fn malformed_descriptors_are_closed_once_and_guard_is_released() {
+        let _guard = FD_TESTS.read().unwrap();
         let requests = Rc::new(Cell::new(0));
         let _requests = request_mock(requests, true);
         for case in 0..3 {

@@ -22,6 +22,7 @@ use core::cell::Cell;
 use core::ffi::{c_char, c_int, c_uint, c_void};
 use std::ffi::{CStr, CString};
 use std::fs;
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -144,6 +145,9 @@ pub struct evdi_logging {
 /// Opaque device context (`struct evdi_device_context`); `evdi_handle` points to this.
 pub struct evdi_device_context {
     fd: c_int,
+    // Only the managed desktop has a per-card broker. Keep it on the
+    // opaque handle so cursor mapping and update cookies use it too.
+    broker: Option<OwnedFd>,
     buffer_to_update: c_int,
     frame_buffers: Vec<evdi_buffer>,
     device_index: c_int,
@@ -578,23 +582,25 @@ fn find_buffer<'a>(ctx: &'a evdi_device_context, id: c_int) -> Option<&'a evdi_b
 #[no_mangle]
 pub extern "C" fn evdi_open(device: c_int) -> evdi_handle {
     let fd = open_device(device);
-    if fd <= 0 {
+    if fd < 0 {
         return core::ptr::null_mut();
     }
+    // SAFETY: open_device transferred a new descriptor to us.
+    evdi_open_fd(device, unsafe { OwnedFd::from_raw_fd(fd) }, None)
+}
 
-    if !(is_evdi(fd) && is_evdi_compatible(fd)) {
-        // SAFETY: fd is a descriptor we opened.
-        unsafe { ffi::close(fd) };
-        return core::ptr::null_mut();
-    }
-
-    if device < 0 || device as usize >= EVDI_USAGE_LEN {
-        unsafe { ffi::close(fd) };
+fn evdi_open_fd(device: c_int, fd: OwnedFd, broker: Option<OwnedFd>) -> evdi_handle {
+    if device < 0
+        || device as usize >= EVDI_USAGE_LEN
+        || !is_evdi(fd.as_raw_fd())
+        || !is_evdi_compatible(fd.as_raw_fd())
+    {
         return core::ptr::null_mut();
     }
 
     let ctx = Box::new(evdi_device_context {
-        fd,
+        fd: fd.into_raw_fd(),
+        broker,
         buffer_to_update: 0,
         frame_buffers: Vec::new(),
         device_index: device,
@@ -729,7 +735,25 @@ pub unsafe extern "C" fn evdi_connect2(
     pixel_area_limit: u32,
     pixel_per_second_limit: u32,
 ) {
-    let Some(ctx) = ctx(handle) else { return };
+    let _ = connect_checked(
+        handle,
+        edid,
+        edid_length,
+        pixel_area_limit,
+        pixel_per_second_limit,
+    );
+}
+
+unsafe fn connect_checked(
+    handle: evdi_handle,
+    edid: *const u8,
+    edid_length: c_uint,
+    pixel_area_limit: u32,
+    pixel_per_second_limit: u32,
+) -> Result<(), c_int> {
+    let Some(ctx) = ctx(handle) else {
+        return Err(22);
+    };
     let mut cmd = uapi::DrmEvdiConnect {
         connected: 1,
         dev_index: ctx.device_index,
@@ -738,12 +762,17 @@ pub unsafe extern "C" fn evdi_connect2(
         pixel_area_limit,
         pixel_per_second_limit,
     };
-    do_ioctl(
+    let result = ffi::drm_ioctl(
         ctx.fd,
         uapi::ioctl_connect(),
         (&mut cmd as *mut uapi::DrmEvdiConnect).cast(),
-        "connect",
     );
+    if result < 0 {
+        let errno = ffi::errno();
+        evdi_log!("Ioctl connect error (errno {})", errno);
+        return Err(errno);
+    }
+    Ok(())
 }
 
 /// # Safety
@@ -893,6 +922,9 @@ unsafe fn request_update_checked(handle: evdi_handle, buffer_id: c_int) -> Resul
         return Err(22);
     };
     ctx.buffer_to_update = buffer_id;
+    if let Some(socket) = &ctx.broker {
+        return safe::shared_capture::daily::request_update(socket);
+    }
     let mut cmd = uapi::DrmEvdiRequestUpdate::default();
     let result = do_ioctl(
         ctx.fd,
@@ -930,7 +962,10 @@ pub unsafe extern "C" fn evdi_ddcci_response(
     );
 }
 
-fn evdi_get_dumb_offset(fd: c_int, handle: u32) -> Option<u64> {
+fn evdi_get_dumb_offset(ctx: &evdi_device_context, handle: u32) -> Option<u64> {
+    if let Some(socket) = &ctx.broker {
+        return safe::shared_capture::daily::map_dumb(socket, handle).ok();
+    }
     let mut map = ffi::DrmModeMapDumb {
         handle,
         ..Default::default()
@@ -938,7 +973,7 @@ fn evdi_get_dumb_offset(fd: c_int, handle: u32) -> Option<u64> {
     // SAFETY: map is valid for the MAP_DUMB ioctl.
     let ret = unsafe {
         do_ioctl(
-            fd,
+            ctx.fd,
             ffi::drm_ioctl_mode_map_dumb(),
             (&mut map as *mut ffi::DrmModeMapDumb).cast(),
             "DRM_MODE_MAP_DUMB",
@@ -948,6 +983,63 @@ fn evdi_get_dumb_offset(fd: c_int, handle: u32) -> Option<u64> {
         None
     } else {
         Some(map.offset)
+    }
+}
+
+/// A cursor event borrows a GEM handle from the painter's DRM file. EVDI
+/// can reuse a handle for many queued events, so the safe recovery point
+/// for excessive growth is closing the entire file during handback.
+#[derive(Default)]
+struct CursorObjects {
+    sizes: std::collections::BTreeMap<u32, u32>,
+    bytes: u32,
+}
+
+impl CursorObjects {
+    // A 512 × 512 ARGB cursor fits in one MiB. Keep an independent ceiling
+    // for many small objects and for their combined advertised allocation.
+    const MAX_OBJECT: u32 = 1 << 20;
+    const MAX_BYTES: u32 = 16 << 20;
+    const MAX_HANDLE: u32 = 1024;
+
+    fn observe(&mut self, card: c_int, handle: u32, size: u32) -> Result<(), c_int> {
+        if handle == 0 && size == 0 {
+            return Ok(()); // Hidden cursor without an object.
+        }
+        if handle == 0 || size == 0 {
+            return Err(ffi::EPROTO);
+        }
+        if let Some(previous) = self.sizes.get(&handle) {
+            // A GEM object's allocation size is fixed. Its pixels can change.
+            return if *previous == size {
+                Ok(())
+            } else {
+                Err(ffi::EPROTO)
+            };
+        }
+        // A fresh painter file only receives cursor handles. Check the ID
+        // as well as bytes because EVDI can squash pending SET events after
+        // assigning IDs. Unseen objects cannot be sized from userspace.
+        if handle > Self::MAX_HANDLE
+            || size > Self::MAX_OBJECT
+            || size > Self::MAX_BYTES - self.bytes
+        {
+            evdi_log!(
+                "card{card} exceeded the shared cursor budget at handle {handle}, size {size}, {} bytes seen",
+                self.bytes
+            );
+            return Err(libc::EOVERFLOW);
+        }
+        self.sizes.insert(handle, size);
+        self.bytes += size;
+        if self.sizes.len().is_power_of_two() {
+            evdi_log!(
+                "card{card} observed {} distinct cursor handles, {} bytes",
+                self.sizes.len(),
+                self.bytes
+            );
+        }
+        Ok(())
     }
 }
 
@@ -974,7 +1066,7 @@ unsafe fn to_evdi_cursor_set(
 
     if ev.enabled != 0 {
         let size = ev.buffer_length as usize;
-        if let Some(offset) = evdi_get_dumb_offset(ctx.fd, ev.buffer_handle) {
+        if let Some(offset) = evdi_get_dumb_offset(ctx, ev.buffer_handle) {
             let ptr = ffi::mmap(
                 core::ptr::null_mut(),
                 size,
@@ -1026,7 +1118,16 @@ extern "C" {
 /// `handle` must be live; `evtctx` must be a valid event context.
 #[no_mangle]
 pub unsafe extern "C" fn evdi_handle_events(handle: evdi_handle, evtctx: *mut evdi_event_context) {
-    let Some(ctx) = ctx(handle) else { return };
+    // Keep the existing void C ABI. Rust capture clients can report device loss.
+    let _ = handle_events_checked(handle, evtctx, None);
+}
+
+unsafe fn handle_events_checked(
+    handle: evdi_handle,
+    evtctx: *mut evdi_event_context,
+    cursor_objects: Option<&Mutex<CursorObjects>>,
+) -> Result<(), c_int> {
+    let ctx = ctx(handle).ok_or(ffi::EIO)?;
 
     // The bytes are reinterpreted as `uapi::DrmEvent` (and larger event structs
     // with u32 fields) below, so the backing storage must be at least 8-byte
@@ -1041,11 +1142,17 @@ pub unsafe extern "C" fn evdi_handle_events(handle: evdi_handle, evtctx: *mut ev
 
     let Some(evtctx) = evtctx.as_ref() else {
         evdi_log!("Error: Event context is null!");
-        return;
+        return Err(ffi::EPROTO);
     };
 
-    if bytes_read <= 0 {
-        return;
+    if bytes_read < 0 {
+        return match ffi::errno() {
+            ffi::EAGAIN | ffi::EINTR => Ok(()),
+            code => Err(code),
+        };
+    }
+    if bytes_read == 0 {
+        return Err(ffi::EIO);
     }
     let bytes_read = bytes_read as usize;
 
@@ -1054,12 +1161,47 @@ pub unsafe extern "C" fn evdi_handle_events(handle: evdi_handle, evtctx: *mut ev
         // SAFETY: bounds checked against bytes_read above.
         let hdr = &*(buf.as_ptr().add(i) as *const uapi::DrmEvent);
         let len = hdr.length as usize;
-        if len == 0 || i + len > bytes_read {
-            break;
+        let minimum = match hdr.type_ {
+            uapi::DRM_EVDI_EVENT_DPMS => core::mem::size_of::<uapi::DrmEvdiEventDpms>(),
+            uapi::DRM_EVDI_EVENT_MODE_CHANGED => {
+                core::mem::size_of::<uapi::DrmEvdiEventModeChanged>()
+            }
+            uapi::DRM_EVDI_EVENT_CRTC_STATE => core::mem::size_of::<uapi::DrmEvdiEventCrtcState>(),
+            uapi::DRM_EVDI_EVENT_CURSOR_SET => core::mem::size_of::<uapi::DrmEvdiEventCursorSet>(),
+            uapi::DRM_EVDI_EVENT_CURSOR_MOVE => {
+                core::mem::size_of::<uapi::DrmEvdiEventCursorMove>()
+            }
+            uapi::DRM_EVDI_EVENT_DDCCI_DATA => core::mem::size_of::<uapi::DrmEvdiEventDdcciData>(),
+            _ => core::mem::size_of::<uapi::DrmEvent>(),
+        };
+        if len < minimum || len > bytes_read - i || len % 4 != 0 {
+            return Err(ffi::EPROTO);
+        }
+        if hdr.type_ == uapi::DRM_EVDI_EVENT_DDCCI_DATA {
+            let event = &*buf.as_ptr().add(i).cast::<uapi::DrmEvdiEventDdcciData>();
+            if event.buffer_length as usize > event.buffer.len() {
+                return Err(ffi::EPROTO);
+            }
+        }
+        if hdr.type_ == uapi::DRM_EVDI_EVENT_CURSOR_SET {
+            if let Some(objects) = cursor_objects {
+                // Check before mmap, allocation or callbacks. A daily worker
+                // propagates a failure to the supervisor for normal handback.
+                let event = &*buf.as_ptr().add(i).cast::<uapi::DrmEvdiEventCursorSet>();
+                objects.lock().unwrap_or_else(|e| e.into_inner()).observe(
+                    ctx.device_index,
+                    event.buffer_handle,
+                    event.buffer_length,
+                )?;
+            }
         }
         dispatch_event(ctx, evtctx, buf.as_ptr().add(i), hdr.type_);
         i += len;
     }
+    if i != bytes_read {
+        return Err(ffi::EPROTO);
+    }
+    Ok(())
 }
 
 /// # Safety

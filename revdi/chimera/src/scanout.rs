@@ -437,6 +437,33 @@ impl HeadScanout {
         }))
     }
 
+    /// Commit one Ella ring slot. The dual-output scheduler yields between
+    /// slots so a newer image can replace the remaining repeats. A fragmented
+    /// delta may also encode as a keyframe. Only a real reset makes *all*
+    /// strips owe a full ring, otherwise fragmented damage would never settle.
+    #[cfg(feature = "live")]
+    pub(crate) fn presented_slot(&mut self, plan: &Plan) {
+        debug_assert_eq!(self.dock.delta_presentations(), 1);
+        debug_assert_eq!(
+            self.dock.dock_buffers(),
+            u32::from(self.dock.damage_frames())
+        );
+        if self.keyframe_owed {
+            debug_assert_eq!(plan, &Plan::Keyframe);
+            self.debt.fill(self.dock.damage_frames());
+            self.keyframe_owed = false;
+        }
+        self.commit_delta();
+    }
+
+    fn commit_delta(&mut self) {
+        for count in &mut self.debt {
+            *count = count.saturating_sub(1);
+        }
+        core::mem::swap(&mut self.hashes, &mut self.pending);
+        self.pending.clear();
+    }
+
     /// Record that `plan`'s frame reached the dock.
     ///
     /// A keyframe rewrites the whole surface in every buffer, so it clears the ledger outright.
@@ -448,11 +475,7 @@ impl HeadScanout {
                 self.debt.iter_mut().for_each(|d| *d = 0);
                 self.keyframe_owed = false;
             }
-            Plan::Damage(_) => {
-                for d in self.debt.iter_mut() {
-                    *d = d.saturating_sub(1);
-                }
-            }
+            Plan::Damage(_) => return self.commit_delta(),
         }
         core::mem::swap(&mut self.hashes, &mut self.pending);
         self.pending.clear();
@@ -831,53 +854,134 @@ mod tests {
         );
     }
 
+    #[derive(Default)]
+    struct NativeReference {
+        batch_sizes: Vec<usize>,
+        fail: bool,
+    }
+    impl StripEncoder for NativeReference {
+        type Error = crate::kshim::Error;
+        fn encode_strips(
+            &mut self,
+            dock: kvino::DockProfile,
+            width: usize,
+            rgb: &[u8],
+            coords: &[(usize, usize)],
+        ) -> Result<Vec<Vec<u8>>, Self::Error> {
+            CpuStripEncoder.encode_strips(dock, width, rgb, coords)
+        }
+        fn encode_native_strips(
+            &mut self,
+            dock: kvino::DockProfile,
+            surface: NativeSurface<'_>,
+            coords: &[(usize, usize)],
+        ) -> Result<Vec<Vec<u8>>, Self::Error> {
+            self.batch_sizes.push(coords.len());
+            let mut rgb = Vec::new();
+            for y in 0..surface.height() {
+                for x in 0..surface.width() {
+                    rgb.extend(surface.rgb_at(x, y));
+                }
+            }
+            let bodies = self.encode_strips(dock, surface.width(), &rgb, coords)?;
+            if std::mem::take(&mut self.fail) {
+                return Err(crate::kshim::EINVAL);
+            }
+            Ok(bodies)
+        }
+    }
+
+    #[cfg(feature = "live")]
+    #[test]
+    fn failed_native_work_preserves_ella_slots_and_cached_strips() {
+        fn view(pixels: &[u8], slot: u32) -> NativeSurface<'_> {
+            NativeSurface::new(
+                pixels,
+                128,
+                16,
+                16,
+                128 * 4,
+                crate::surface::NativeAllocationId { pool: 1, slot },
+                None,
+            )
+            .unwrap()
+        }
+
+        let dock = kvino::DockProfile::for_family(kvino::Family::Ella)
+            .unwrap()
+            .steady();
+        let mut scanout = HeadScanout::new(dock);
+        let mut changes = NativeChanges::new(dock);
+        let mut encoder = NativeReference::default();
+        let a = vec![10; 128 * 16 * 4];
+        let mut b = a.clone();
+        b[2] = 200;
+        let old = view(&a, 0);
+        let new = view(&b, 1);
+
+        // A newer capture interrupts the first image after one slot on the second head.
+        changes.update(None, old).unwrap();
+        let first = scanout.plan_native_revisions(old, &changes).unwrap();
+        scanout
+            .encode_view_with(&first, SurfaceView::Native(old), 1, &mut encoder)
+            .unwrap()
+            .unwrap();
+        scanout.presented_slot(&first);
+        let cached = scanout.bodies.clone();
+        assert_eq!(scanout.debt, [2, 2]);
+
+        // Even a complete set of flags must be discarded if the comparator fails.
+        assert!(changes
+            .update_with(Some(old), new, |p, c, w, h, flags| {
+                encoder.compare_native_strips(p, c, w, h, flags)?;
+                Err(crate::kshim::EINVAL)
+            })
+            .is_err());
+        assert_eq!(changes.revisions(), scanout.hashes);
+        changes
+            .update_with(Some(old), new, |p, c, w, h, flags| {
+                encoder.compare_native_strips(p, c, w, h, flags)
+            })
+            .unwrap();
+        let plan = scanout.plan_native_revisions(new, &changes).unwrap();
+        encoder.fail = true;
+        assert!(scanout
+            .encode_view_with(&plan, SurfaceView::Native(new), 1, &mut encoder)
+            .is_err());
+        assert_eq!(scanout.hashes, [1, 1]);
+        assert_eq!(scanout.body_hashes, scanout.hashes);
+        assert_eq!(scanout.bodies, cached);
+        assert_eq!(scanout.debt, [3, 2]);
+
+        // Only the changed strip needs fresh encoding. Each presentation pays one slot.
+        for remaining in [[2, 1], [1, 0], [0, 0]] {
+            let retry = scanout.plan_native_revisions(new, &changes).unwrap();
+            scanout
+                .encode_view_with(&retry, SurfaceView::Native(new), 1, &mut encoder)
+                .unwrap()
+                .unwrap();
+            scanout.presented_slot(&retry);
+            assert_eq!(scanout.debt, remaining);
+        }
+        assert_ne!(scanout.bodies[0], cached[0]);
+        assert_eq!(scanout.bodies[1], cached[1]);
+        assert_eq!(encoder.batch_sizes, [2, 1, 1]);
+        assert_eq!(
+            scanout.plan_native_revisions(new, &changes).unwrap(),
+            Plan::Idle
+        );
+    }
+
     #[test]
     fn native_hashes_and_transactional_cache_match_rgb() {
         use crate::surface::NativeAllocationId;
-        struct NativeReference {
-            batches: usize,
-            fail: bool,
-        }
-        impl StripEncoder for NativeReference {
-            type Error = crate::kshim::Error;
-            fn encode_strips(
-                &mut self,
-                dock: kvino::DockProfile,
-                width: usize,
-                rgb: &[u8],
-                coords: &[(usize, usize)],
-            ) -> Result<Vec<Vec<u8>>, Self::Error> {
-                CpuStripEncoder.encode_strips(dock, width, rgb, coords)
-            }
-            fn encode_native_strips(
-                &mut self,
-                dock: kvino::DockProfile,
-                surface: NativeSurface<'_>,
-                coords: &[(usize, usize)],
-            ) -> Result<Vec<Vec<u8>>, Self::Error> {
-                self.batches += 1;
-                if std::mem::take(&mut self.fail) {
-                    return Err(crate::kshim::EINVAL);
-                }
-                let mut rgb = Vec::new();
-                for y in 0..surface.height() {
-                    for x in 0..surface.width() {
-                        rgb.extend(surface.rgb_at(x, y));
-                    }
-                }
-                self.encode_strips(dock, surface.width(), &rgb, coords)
-            }
-        }
         let dock = ridge();
         let (w, h, visible, stride) = (128, 32, 29, 128 * 4 + 16);
         let mut bytes = vec![0xff; stride * visible];
         let mut rgb = vec![0; w * h * 3];
         let mut native_head = HeadScanout::new(dock);
         let mut rgb_head = HeadScanout::new(dock);
-        let mut encoder = NativeReference {
-            batches: 0,
-            fail: false,
-        };
+        let mut encoder = NativeReference::default();
         for generation in 0..4 {
             if generation > 0 {
                 bytes[(generation * 7 + 4) * stride + generation * 20] ^= 0x71;
@@ -927,7 +1031,7 @@ mod tests {
             assert_eq!(native_frame.presentations, rgb_frame.presentations);
             native_head.presented(&native_plan);
             rgb_head.presented(&rgb_plan);
-            let batches = encoder.batches;
+            let batches = encoder.batch_sizes.len();
             for _ in 0..8 {
                 let a = native_head.plan_unchanged_view(SurfaceView::Native(native));
                 let b = rgb_head.plan_unchanged(w, h, &rgb);
@@ -944,7 +1048,8 @@ mod tests {
                 rgb_head.presented(&b);
             }
             assert_eq!(
-                encoder.batches, batches,
+                encoder.batch_sizes.len(),
+                batches,
                 "retransmit debt must reuse encoded bodies"
             );
             assert!(!native_head.owes_retransmission());

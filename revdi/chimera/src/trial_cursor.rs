@@ -13,6 +13,7 @@ pub struct CursorPlane {
     position: (i32, i32),
     changed: bool,
     snapshot_bitmap: Option<Arc<CursorBitmap>>,
+    lock_bitmap: Option<Arc<CursorBitmap>>,
     revision: u64,
 }
 
@@ -84,8 +85,35 @@ impl CursorPlane {
         }
     }
 
+    /// A desktop cursor can contain a drag preview. Keep tracking EVDI's
+    /// pointer while locked, since it may never resend the same shape.
+    pub(crate) fn set_locked(&mut self, locked: bool, arrow: &Arc<CursorBitmap>) {
+        self.lock_bitmap = locked.then(|| Arc::clone(arrow));
+        self.changed = true;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Use an independent arrow even when the desktop theme cannot be loaded.
+    pub(crate) fn fallback_arrow() -> CursorBitmap {
+        let mut pixels = vec![0; 12 * 16];
+        for (y, right) in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 5, 4, 3, 2]
+            .into_iter()
+            .enumerate()
+        {
+            for x in 0..=right {
+                let edge = x == 0 || x == right || (y == 11 && x >= 5) || y == 15;
+                pixels[y * 12 + x] = if edge { 0xff000000 } else { 0xffffffff };
+            }
+        }
+        CursorBitmap::new(12, 16, 12, pixels).expect("fixed lock pointer dimensions")
+    }
+
     pub fn snapshot(&self) -> CursorSnapshot {
-        CursorSnapshot::new(self.snapshot_bitmap.clone(), self.position, self.revision)
+        let bitmap = self
+            .snapshot_bitmap
+            .as_ref()
+            .map(|current| self.lock_bitmap.as_ref().unwrap_or(current).clone());
+        CursorSnapshot::new(bitmap, self.position, self.revision)
     }
 
     pub fn take_changed(&mut self) -> bool {
@@ -114,6 +142,11 @@ impl CursorPlane {
             return Err("invalid cursor composition surface".into());
         }
         output.copy_from_slice(desktop);
+        if self.lock_bitmap.is_some() {
+            // The lock trial only uses native snapshots. Suppress any
+            // application bitmap if a caller uses the RGB path here.
+            return Ok(());
+        }
         let Some(image) = &self.image else {
             return Ok(());
         };
@@ -164,6 +197,68 @@ mod tests {
             pixels,
             pixel_format: u32::from_le_bytes(*b"AR24"),
             stride,
+        }
+    }
+
+    #[test]
+    fn locked_snapshot_tracks_the_pointer_without_drawing_application_pixels() {
+        let mut cursor = CursorPlane::default();
+        let fallback = Arc::new(CursorPlane::fallback_arrow());
+        cursor
+            .set_image(image(1, 1, 4, vec![0, 0, 255, 255]))
+            .unwrap();
+        cursor.set_locked(true, &fallback);
+        let locked = cursor.snapshot();
+        let arrow = locked.bitmap().unwrap();
+        assert_eq!(arrow.width(), 12);
+        assert!(!arrow.pixels().contains(&0xffff0000));
+        cursor.move_to(13, 17);
+        assert_eq!(cursor.snapshot().position(), (13, 17));
+        cursor.set_locked(false, &fallback);
+        assert_eq!(cursor.snapshot().bitmap().unwrap().pixels(), &[0xffff0000]);
+        cursor.set_locked(true, &fallback);
+        let mut hidden = image(0, 0, 0, vec![]);
+        hidden.enabled = false;
+        cursor.set_image(hidden).unwrap();
+        assert!(cursor.snapshot().bitmap().is_none());
+        cursor
+            .set_image(image(1, 1, 4, vec![255, 0, 0, 255]))
+            .unwrap();
+        assert_eq!(cursor.snapshot().bitmap().unwrap().pixels(), arrow.pixels());
+        cursor.set_locked(false, &fallback);
+        assert_eq!(cursor.snapshot().bitmap().unwrap().pixels(), &[0xff0000ff]);
+    }
+
+    #[test]
+    fn themed_pointer_preserves_padding_position_and_visibility_across_locks() {
+        let mut pixels = vec![0; 32 * 32];
+        pixels[4 * 32 + 4] = 0xff4d4d4d;
+        pixels[5 * 32 + 4] = 0x80cc8844;
+        let theme = Arc::new(CursorBitmap::new(32, 32, 32, pixels).unwrap());
+        let mut cursor = CursorPlane::default();
+        let app = || image(1, 1, 4, vec![0, 0, 255, 255]);
+        cursor.set_image(app()).unwrap();
+        for pos in [(-4, -4), (1915, 1075)] {
+            cursor.move_to(pos.0, pos.1);
+            cursor.set_locked(true, &theme);
+            let locked = cursor.snapshot();
+            assert_eq!(locked.position(), pos);
+            assert_eq!(locked.bitmap().unwrap().pixels(), theme.pixels());
+            let mut hide = app();
+            hide.enabled = false;
+            cursor.set_image(hide).unwrap();
+            assert!(cursor.snapshot().bitmap().is_none());
+            cursor.set_image(app()).unwrap();
+            cursor.move_to(50, 60);
+            let moved = cursor.snapshot();
+            assert_eq!(moved.position(), (50, 60));
+            assert_eq!(
+                moved.bitmap().unwrap().shape_revision(),
+                theme.shape_revision()
+            );
+            cursor.set_locked(false, &theme);
+            assert_eq!(cursor.snapshot().bitmap().unwrap().pixels(), &[0xffff0000]);
+            assert_eq!(locked.bitmap().unwrap().pixels(), theme.pixels());
         }
     }
 

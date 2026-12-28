@@ -8,19 +8,20 @@
 //! tied to one lifetime.
 
 use super::{
-    evdi_add_device, evdi_buffer, evdi_check_device, evdi_close, evdi_connect2, evdi_cursor_move,
-    evdi_cursor_set, evdi_ddcci_data, evdi_ddcci_response, evdi_device_context, evdi_device_status,
-    evdi_disconnect, evdi_enable_cursor_events, evdi_event_context, evdi_get_event_ready,
-    evdi_handle_events, evdi_mode, evdi_open, evdi_rect, evdi_register_buffer,
-    evdi_unregister_buffer,
+    evdi_add_device, evdi_buffer, evdi_check_device, evdi_close, evdi_cursor_move, evdi_cursor_set,
+    evdi_ddcci_data, evdi_ddcci_response, evdi_device_context, evdi_device_status, evdi_disconnect,
+    evdi_enable_cursor_events, evdi_event_context, evdi_get_event_ready, evdi_mode, evdi_open,
+    evdi_rect, evdi_register_buffer, evdi_unregister_buffer,
 };
 use crate::ffi;
 use core::ffi::{c_int, c_void};
 use core::ptr::NonNull;
+use std::os::fd::{AsRawFd, BorrowedFd};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub mod shared_capture;
+pub use shared_capture::daily::initialise_daily;
 
 const BUFFER_ID: c_int = 1;
 /// How long to wait for a freshly added card's node to appear, and how often to look.
@@ -30,14 +31,17 @@ const ADD_SETTLE_DELAY: Duration = Duration::from_millis(20);
 const MAX_DEVICE_INDEX: c_int = 64;
 const MAX_DAMAGE_RECTS: usize = 16;
 
-/// Errors produced before a Revdi device can be used.
+/// Errors opening a Revdi device or receiving updates from it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     AddDevice,
     NoAvailableDevice,
     OpenDevice(c_int),
     InvalidEdidLength,
+    ConnectIoctl(c_int),
     CaptureIoctl(c_int),
+    EventIo(c_int),
+    EventPoll(i16),
     ExternalBuffer,
     PendingBuffer,
 }
@@ -45,10 +49,24 @@ pub enum Error {
 impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Self::ConnectIoctl(errno) => write!(
+                f,
+                "EVDI connect ioctl failed: {}",
+                std::io::Error::from_raw_os_error(*errno)
+            ),
             Self::CaptureIoctl(errno) => write!(
                 f,
                 "EVDI capture ioctl failed: {}",
                 std::io::Error::from_raw_os_error(*errno)
+            ),
+            Self::EventIo(errno) => write!(
+                f,
+                "EVDI event I/O failed: {}",
+                std::io::Error::from_raw_os_error(*errno)
+            ),
+            Self::EventPoll(flags) => write!(
+                f,
+                "EVDI event descriptor disconnected or invalid (poll flags {flags:#x})"
             ),
             Self::AddDevice => write!(f, "failed to add a Revdi device"),
             Self::NoAvailableDevice => write!(f, "no available Revdi device"),
@@ -116,6 +134,8 @@ pub struct CursorPosition {
 /// One DDC/CI transaction requested by the virtual I2C adapter.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DdcciRequest {
+    /// Earliest observation of this request. EVDI replies have no transaction ID.
+    pub received_at: Instant,
     pub address: u16,
     pub flags: u16,
     pub buffer: Vec<u8>,
@@ -199,6 +219,7 @@ struct EventState {
     mode: Mutex<Option<evdi_mode>>,
     ready_buffer: Mutex<Option<c_int>>,
     events: Mutex<Vec<DeviceEvent>>,
+    cursor_objects: Mutex<super::CursorObjects>,
 }
 
 fn with_event_state(user_data: *mut c_void, f: impl FnOnce(&EventState)) {
@@ -308,6 +329,7 @@ extern "C" fn ddcci_data(request: evdi_ddcci_data, user_data: *mut c_void) {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(DeviceEvent::Ddcci(DdcciRequest {
+                received_at: Instant::now(),
                 address: request.address,
                 flags: request.flags,
                 buffer,
@@ -386,9 +408,12 @@ impl Device {
         {
             return Err(Error::OpenDevice(index));
         }
-        let handle = NonNull::new(evdi_open(index)).ok_or(Error::OpenDevice(index))?;
+        let handle = match shared_capture::daily::take(index)? {
+            Some((drm, socket)) => crate::evdi_open_fd(index, drm, Some(socket)),
+            None => evdi_open(index),
+        };
         let device = Self {
-            handle,
+            handle: NonNull::new(handle).ok_or(Error::OpenDevice(index))?,
             state: Box::default(),
             buffer: None,
             mode: None,
@@ -429,15 +454,15 @@ impl Device {
         let edid_len = u32::try_from(edid.len()).map_err(|_| Error::InvalidEdidLength)?;
         // SAFETY: the owned handle is live and `edid` remains valid for the synchronous ioctl.
         unsafe {
-            evdi_connect2(
+            super::connect_checked(
                 self.handle.as_ptr(),
                 edid.as_ptr(),
                 edid_len,
                 pixel_area_limit,
                 pixel_per_second_limit,
-            );
+            )
         }
-        Ok(())
+        .map_err(Error::ConnectIoctl)
     }
 
     /// The last mode selected by the compositor.
@@ -456,7 +481,8 @@ impl Device {
             if remaining.is_zero() {
                 return None;
             }
-            self.poll_events(remaining.min(Duration::from_millis(200)));
+            self.poll_events(remaining.min(Duration::from_millis(200)), None)
+                .ok()?;
         }
     }
 
@@ -473,7 +499,7 @@ impl Device {
         if self.external_mode {
             return Err(Error::ExternalBuffer);
         }
-        self.poll_events(Duration::ZERO);
+        self.poll_events(Duration::ZERO, None)?;
         if self.buffer.is_none() {
             return Ok(None);
         }
@@ -497,7 +523,7 @@ impl Device {
             if remaining.is_zero() {
                 return Ok(None);
             }
-            self.poll_events(remaining);
+            self.poll_events(remaining, None)?;
             if self.take_ready() {
                 self.update_pending = false;
                 return self.grab_frame();
@@ -550,7 +576,7 @@ impl Device {
         buffer_id: c_int,
         timeout: Duration,
     ) -> Result<Option<ExternalFrame>, Error> {
-        self.poll_events(Duration::ZERO);
+        self.poll_events(Duration::ZERO, None)?;
         if !self.external_mode {
             return Err(Error::ExternalBuffer);
         }
@@ -597,7 +623,7 @@ impl Device {
             if remaining.is_zero() {
                 return Ok(None);
             }
-            self.poll_events(remaining);
+            self.poll_events(remaining, None)?;
             if !self.update_pending {
                 return Ok(None);
             }
@@ -651,7 +677,29 @@ impl Device {
 
     /// Poll and drain non-frame events into owned Rust values.
     pub fn events(&mut self, timeout: Duration) -> Vec<DeviceEvent> {
-        self.poll_events(timeout);
+        let _ = self.poll_events(timeout, None);
+        self.drain_events()
+    }
+
+    /// Wait for DRM or a caller-owned wake descriptor. The caller drains the latter.
+    /// Events already gathered during capture take priority over a blocking poll.
+    pub fn try_events(
+        &mut self,
+        timeout: Duration,
+        wake: Option<BorrowedFd<'_>>,
+    ) -> Result<Vec<DeviceEvent>, Error> {
+        let queued = !self
+            .state
+            .events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty();
+        self.poll_events(if queued { Duration::ZERO } else { timeout }, wake)?;
+        Ok(self.drain_events())
+    }
+
+    /// Take control events gathered by a frame request without polling the device again.
+    pub fn drain_events(&mut self) -> Vec<DeviceEvent> {
         core::mem::take(&mut *self.state.events.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
@@ -709,16 +757,25 @@ impl Device {
         }))
     }
 
-    fn poll_events(&mut self, timeout: Duration) {
+    fn poll_events(
+        &mut self,
+        timeout: Duration,
+        wake: Option<BorrowedFd<'_>>,
+    ) -> Result<(), Error> {
         // SAFETY: the owned handle remains live.
         let fd = unsafe { evdi_get_event_ready(self.handle.as_ptr()) };
-        if !wait_readable(fd, timeout) {
-            return;
+        if !wait_readable(fd, wake, timeout)? {
+            return Ok(());
         }
         let mut context = self.event_context();
+        // Shared capture uses a dedicated DRM file and no registered buffers.
+        // Keep the budget for its full lifetime, across hides and mode changes.
+        let objects = (self.external_mode && self.external_buffers.is_empty())
+            .then_some(&self.state.cursor_objects);
         // SAFETY: `context` and its boxed callback state remain valid for this synchronous call.
         unsafe {
-            evdi_handle_events(self.handle.as_ptr(), &mut context);
+            super::handle_events_checked(self.handle.as_ptr(), &mut context, objects)
+                .map_err(Error::EventIo)?;
         }
         let selected = self
             .state
@@ -732,6 +789,7 @@ impl Device {
                 self.register_mode(mode);
             }
         }
+        Ok(())
     }
 
     fn event_context(&self) -> evdi_event_context {
@@ -835,40 +893,130 @@ impl Drop for Device {
     }
 }
 
-fn wait_readable(fd: c_int, timeout: Duration) -> bool {
+fn wait_readable(
+    fd: c_int,
+    wake: Option<BorrowedFd<'_>>,
+    timeout: Duration,
+) -> Result<bool, Error> {
     if fd < 0 {
-        return false;
+        return Err(Error::EventPoll(ffi::POLLNVAL));
     }
-    let mut poll_fd = ffi::PollFd {
+    let entry = |fd| ffi::PollFd {
         fd,
         events: ffi::POLLIN,
         revents: 0,
     };
-    // Deadline callers pass the remaining duration, often below one millisecond.
-    // Flooring it to zero makes them spin in poll(0) until their deadline expires.
-    // Round positive waits up; zero stays nonblocking and readable fds still wake early.
+    let mut fds = [entry(fd), entry(wake.map_or(-1, |w| w.as_raw_fd()))];
+    let count = 1 + usize::from(wake.is_some());
+    // Round a positive remainder up so sub-millisecond waits do not spin.
     let timeout_ms = timeout
         .as_nanos()
         .div_ceil(1_000_000)
         .min(c_int::MAX as u128) as c_int;
-    // SAFETY: `poll_fd` is one initialized entry and remains live for the call.
-    let ready = unsafe { ffi::poll(&mut poll_fd, 1, timeout_ms) };
-    ready > 0 && poll_fd.revents & ffi::POLLIN != 0
+    // SAFETY: both entries remain initialised throughout the call.
+    if unsafe { ffi::poll(fds.as_mut_ptr(), count, timeout_ms) } < 0 {
+        return match ffi::errno() {
+            ffi::EINTR => Ok(false),
+            code => Err(Error::EventIo(code)),
+        };
+    }
+    for item in &fds[..count] {
+        if item.revents & (ffi::POLLERR | ffi::POLLHUP | ffi::POLLNVAL) != 0 {
+            return Err(Error::EventPoll(item.revents));
+        }
+    }
+    Ok(fds[0].revents & ffi::POLLIN != 0)
 }
+
+// A concurrent fork briefly duplicates even CLOEXEC descriptors before exec.
+// Keep the Python spawn out of tests that check immediate peer EOF or HUP,
+// or deliberately clear CLOEXEC. Those tests still run alongside each other.
+#[cfg(test)]
+static FD_TESTS: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{Read, Write};
-    use std::os::fd::AsRawFd;
+    use std::os::fd::{AsFd, IntoRawFd};
     use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn device_loss_is_distinct_from_idle_and_an_explicit_wake() {
+        let _guard = FD_TESTS.read().unwrap();
+        let (device, peer) = UnixStream::pair().unwrap();
+        let (wake, mut signal) = UnixStream::pair().unwrap();
+        signal.write_all(&[1]).unwrap();
+        let started = Instant::now();
+        assert_eq!(
+            wait_readable(
+                device.as_raw_fd(),
+                Some(wake.as_fd()),
+                Duration::from_secs(2)
+            ),
+            Ok(false)
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+        drop(peer);
+        assert!(matches!(
+            wait_readable(device.as_raw_fd(), Some(wake.as_fd()), Duration::ZERO),
+            Err(Error::EventPoll(_))
+        ));
+        assert_eq!(
+            wait_readable(-1, None, Duration::ZERO),
+            Err(Error::EventPoll(ffi::POLLNVAL))
+        );
+    }
+
+    #[test]
+    fn checked_capture_rejects_bad_records_and_eof() {
+        let _guard = FD_TESTS.read().unwrap();
+        for (bytes, code) in [
+            (vec![], ffi::EIO),
+            (vec![1, 0, 0, 128, 8, 0, 0, 0], ffi::EPROTO),
+            (vec![0; 3], ffi::EPROTO),
+        ] {
+            let (reader, mut peer) = UnixStream::pair().unwrap();
+            if bytes.is_empty() {
+                peer.shutdown(std::net::Shutdown::Write).unwrap();
+            } else {
+                peer.write_all(&bytes).unwrap();
+            }
+            let context = Box::new(super::super::evdi_device_context {
+                fd: reader.into_raw_fd(),
+                buffer_to_update: 0,
+                device_index: -1,
+                broker: None,
+                cursor_events_enabled: core::cell::Cell::new(false),
+                frame_buffers: vec![],
+            });
+            let mut device = Device {
+                handle: NonNull::new(Box::into_raw(context)).unwrap(),
+                state: Box::default(),
+                buffer: None,
+                mode: None,
+                update_pending: false,
+                external_buffers: Vec::new(),
+                external_mode: false,
+                pending_buffer: None,
+            };
+            assert!(
+                matches!(device.try_next_frame(Duration::ZERO), Err(Error::EventIo(c)) if c == code)
+            );
+            drop(peer);
+            assert!(matches!(
+                device.try_events(Duration::ZERO, None),
+                Err(Error::EventPoll(_))
+            ));
+        }
+    }
 
     #[test]
     fn a_fractional_millisecond_wait_blocks_until_timeout() {
         let (reader, _writer) = UnixStream::pair().unwrap();
         let timeout = Duration::from_micros(900);
         let started = Instant::now();
-        assert!(!wait_readable(reader.as_raw_fd(), timeout));
+        assert!(!wait_readable(reader.as_raw_fd(), None, timeout).unwrap());
         // Rounding a positive remainder down to zero turns the caller's deadline loop
         // into a busy wait. An empty descriptor must actually wait for this remainder.
         assert!(started.elapsed() >= timeout);
@@ -877,13 +1025,13 @@ mod tests {
     #[test]
     fn zero_timeout_checks_readiness_without_consuming_the_event() {
         let (mut reader, mut writer) = UnixStream::pair().unwrap();
-        assert!(!wait_readable(reader.as_raw_fd(), Duration::ZERO));
+        assert!(!wait_readable(reader.as_raw_fd(), None, Duration::ZERO).unwrap());
         writer.write_all(&[7]).unwrap();
-        assert!(wait_readable(reader.as_raw_fd(), Duration::ZERO));
+        assert!(wait_readable(reader.as_raw_fd(), None, Duration::ZERO).unwrap());
         let mut byte = [0];
         reader.read_exact(&mut byte).unwrap();
         assert_eq!(byte, [7]);
-        assert!(!wait_readable(reader.as_raw_fd(), Duration::ZERO));
+        assert!(!wait_readable(reader.as_raw_fd(), None, Duration::ZERO).unwrap());
     }
 
     #[test]
@@ -892,10 +1040,11 @@ mod tests {
         let sender = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(10));
             writer.write_all(&[1]).unwrap();
+            writer
         });
         let timeout = Duration::from_secs(2);
         let started = Instant::now();
-        let ready = wait_readable(reader.as_raw_fd(), timeout);
+        let ready = wait_readable(reader.as_raw_fd(), None, timeout).unwrap();
         sender.join().unwrap();
         assert!(ready);
         assert!(started.elapsed() < timeout);
@@ -903,11 +1052,13 @@ mod tests {
 
     #[test]
     fn a_pending_update_survives_timeout_and_consumes_its_late_reply() {
-        // An invalid fd makes any unintended ioctl fail immediately without opening a device.
+        // A quiet socket can be polled and rejects DRM ioctls without opening a device.
+        let (reader, _peer) = UnixStream::pair().unwrap();
         let context = Box::new(super::super::evdi_device_context {
-            fd: -1,
+            fd: reader.into_raw_fd(),
             buffer_to_update: 2,
             device_index: -1,
+            broker: None,
             cursor_events_enabled: core::cell::Cell::new(false),
             frame_buffers: vec![evdi_buffer {
                 id: 2,
@@ -934,6 +1085,10 @@ mod tests {
             external_mode: false,
             pending_buffer: None,
         };
+        assert!(matches!(
+            device.connect(&[0; 128], 1, 60),
+            Err(Error::ConnectIoctl(_))
+        ));
         assert!(device.try_next_frame(Duration::ZERO).unwrap().is_none());
         assert!(device.update_pending);
         *device.state.ready_buffer.lock().unwrap() = Some(BUFFER_ID);
@@ -952,6 +1107,7 @@ mod tests {
             fd: -1,
             buffer_to_update: 0,
             device_index: -1,
+            broker: None,
             frame_buffers: vec![],
             cursor_events_enabled: core::cell::Cell::new(false),
         });
@@ -996,6 +1152,41 @@ mod tests {
         assert!(
             matches!(device.events(Duration::ZERO).as_slice(), [DeviceEvent::CursorSet(c)] if !c.enabled)
         );
+    }
+
+    #[test]
+    fn shared_cursor_budget_counts_objects_across_changes_and_hides() {
+        use crate::CursorObjects;
+        let mut objects = CursorObjects::default();
+        let size = CursorObjects::MAX_OBJECT;
+        // Eight hours of changes at 60 Hz through the same two handles.
+        for i in 0..8 * 3600 * 60 {
+            objects.observe(0, 1 + i % 2, size).unwrap();
+        }
+        objects.observe(0, 0, 0).unwrap();
+        assert_eq!(objects.bytes, 2 * size);
+        assert_eq!(objects.sizes.len(), 2);
+        assert_eq!(objects.observe(0, 1, size - 1), Err(ffi::EPROTO));
+        assert_eq!(objects.observe(0, 0, 8), Err(ffi::EPROTO));
+        assert_eq!(objects.observe(0, 3, size + 1), Err(libc::EOVERFLOW));
+        let limit = CursorObjects::MAX_BYTES / size;
+        for handle in 3..=limit {
+            objects.observe(0, handle, size).unwrap();
+        }
+        objects.observe(0, 1, size).unwrap();
+        assert_eq!(objects.observe(0, limit + 1, 4), Err(libc::EOVERFLOW));
+        assert_eq!(objects.bytes, CursorObjects::MAX_BYTES);
+        assert_eq!(objects.sizes.len(), limit as usize);
+        // The other card has a separate handle namespace. A gap in IDs
+        // could be caused by events already squashed in the kernel.
+        let mut other = CursorObjects::default();
+        other.observe(2, 1, 4096).unwrap();
+        other.observe(2, CursorObjects::MAX_HANDLE, 4096).unwrap();
+        assert_eq!(
+            other.observe(2, CursorObjects::MAX_HANDLE + 1, 4096),
+            Err(libc::EOVERFLOW)
+        );
+        assert_eq!(other.bytes, 8192);
     }
 
     #[test]
@@ -1078,6 +1269,7 @@ mod tests {
             fd,
             buffer_to_update: 0,
             device_index: -1,
+            broker: None,
             frame_buffers: Vec::new(),
             cursor_events_enabled: core::cell::Cell::new(true),
         });
@@ -1116,6 +1308,7 @@ mod tests {
             file.seek(SeekFrom::Start(0)).unwrap();
         }
         let initial = [3_u8, 2, 1, 255, 6, 5, 4, 128, 9, 8, 7, 0, 12, 11, 10, 255];
+        device.enable_shared_capture().unwrap();
         file.write_all_at(&initial, BITMAP_OFFSET).unwrap();
         queue(&mut file, &[(1, HANDLE, 16), (1, HANDLE, 16)]);
         let events = device.events(Duration::ZERO);
@@ -1137,6 +1330,26 @@ mod tests {
         assert!(matches!(&events[0], DeviceEvent::CursorSet(c) if c.pixels == initial));
         assert_eq!(io.borrow().maps, 3);
 
+        // The managed worker still reads fresh pixels, but asking for the
+        // offset locally would switch the DRM file's PID twice per shape.
+        {
+            use shared_capture::daily::tests::{channels, read_request, reply_offset};
+            let (worker, broker) = channels();
+            // SAFETY: this fixture has exclusive access to the live context.
+            unsafe { device.handle.as_mut() }.broker = Some(worker);
+            file.write_all_at(&initial, BITMAP_OFFSET).unwrap();
+            queue(&mut file, &[(1, HANDLE, 16)]);
+            reply_offset(&broker, BITMAP_OFFSET);
+            assert!(matches!(device.events(Duration::ZERO).as_slice(),
+                    [DeviceEvent::CursorSet(c)] if c.enabled && c.pixels == initial));
+            assert_eq!(
+                read_request(&broker),
+                [b"M".as_slice(), &HANDLE.to_ne_bytes()].concat()
+            );
+            assert_eq!(io.borrow().maps, 3);
+            unsafe { device.handle.as_mut() }.broker = None;
+        }
+
         queue(&mut file, &[(0, 0, 0), (0, HANDLE, 16)]);
         let hidden = device.events(Duration::ZERO);
         assert_eq!(hidden.len(), 2);
@@ -1148,6 +1361,21 @@ mod tests {
             (io.borrow().maps, io.borrow().closes, io.borrow().disabled),
             (3, 0, 0)
         );
+
+        // A large object or high ID must fail before any attempt to map,
+        // close or disable the queued cursor. The supervisor owns recovery.
+        for (handle, size) in [(HANDLE + 1, u32::MAX), (u32::MAX, 16)] {
+            queue(&mut file, &[(1, handle, size)]);
+            assert!(matches!(
+                device.try_events(Duration::ZERO, None),
+                Err(Error::EventIo(libc::EOVERFLOW))
+            ));
+        }
+        assert_eq!(
+            (io.borrow().maps, io.borrow().closes, io.borrow().disabled),
+            (3, 0, 0)
+        );
+        assert_eq!(device.state.cursor_objects.lock().unwrap().bytes, 16);
 
         // Genuine mapping failures still disable the separate-cursor policy; direct capture
         // must stop instead of accepting framebuffer pixels with a kernel-composited cursor.
@@ -1181,10 +1409,12 @@ mod tests {
                 }
             })
             .collect::<Vec<_>>();
+        let (reader, _peer) = UnixStream::pair().unwrap();
         let context = Box::new(super::super::evdi_device_context {
-            fd: -1,
+            fd: reader.into_raw_fd(),
             buffer_to_update: 7,
             device_index: -1,
+            broker: None,
             cursor_events_enabled: core::cell::Cell::new(true),
             frame_buffers: buffers
                 .iter()

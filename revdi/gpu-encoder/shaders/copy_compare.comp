@@ -1,0 +1,34 @@
+#version 450
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Each workgroup copies a 64x8 tile. The 1920x1080 image has no partial tiles.
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer Source { uint source_pixels[]; };
+layout(set=0,binding=1,std430) readonly buffer Prior { uint prior_pixels[]; };
+layout(set=0,binding=2,std430) writeonly buffer OutputImage { uint output_pixels[]; };
+layout(set=0,binding=3,std430) buffer Changes { uint changed; };
+layout(push_constant) uniform Parameters {
+    uint source_stride;
+    uint output_stride;
+} pc;
+shared uint tile_changed;
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    if (lane == 0) tile_changed = 0;
+    barrier();
+
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_WorkGroupID.y * 8;
+    uint difference = 0;
+    for (uint row = 0; row < 8; row++) {
+        uint pixel = source_pixels[(y + row) * pc.source_stride + x];
+        uint dst = (y + row) * pc.output_stride + x;
+        output_pixels[dst] = pixel;
+        difference |= pixel ^ prior_pixels[dst];
+    }
+
+    // Preserve the X byte in the snapshot and compare only visible RGB.
+    if ((difference & 0x00ffffffu) != 0) atomicOr(tile_changed, 1u);
+    barrier();
+    if (lane == 0 && tile_changed != 0) atomicOr(changed, 1u);
+}

@@ -5,7 +5,9 @@
 //! Handle ownership and the C ABI boundary live in `librevdi`'s safe Rust client. Chimera only
 //! deals in borrowed coherent frames.
 
-pub use evdi::safe::{Cursor, DamageRect, Device as RevdiCard, DeviceEvent, Error, Frame, Mode};
+pub use evdi::safe::{
+    initialise_daily, Cursor, DamageRect, Device as RevdiCard, DeviceEvent, Error, Frame, Mode,
+};
 
 /// Connect a Revdi output using the dock sink's EDID.
 pub fn connect_monitor(card: &mut RevdiCard, edid: &[u8]) -> Result<(), Error> {

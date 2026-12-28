@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Bounded, single-head Ella trial. No reconnect loop, card creation or CPU fallback.
+//! Supervised Ella trials and daily operation. Shared capture hands the
+//! displays back on a session change or monitor disconnection.
+
+mod dual;
+pub use dual::{run_dual, run_dual_daily, run_dual_shared, DualObserver, SessionEvent};
 
 use crate::capture_pool::{CapturePool, FrameLease};
 use crate::native_changes::NativeChanges;
@@ -13,6 +17,11 @@ use crate::trial_capture::CaptureWorker;
 use crate::trial_cursor::CursorPlane;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// Maximum monotonic time from releasing the dock to receiving logind's
+/// resume signal. Device suspend and wake can consume over nine seconds
+/// even though the kernel excludes time spent asleep from this clock.
+pub const RESUME_SIGNAL_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
@@ -59,6 +68,10 @@ pub struct CaptureStats {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CaptureDiagnostics {
+    pub ddcci_requests: u64,
+    pub ddcci_submitted: u64,
+    pub ddcci_negative: u64,
+    pub ddcci_slowest: Duration,
     pub unchanged: u64,
     pub event_waits: u64,
     pub conversion_time: Duration,
@@ -70,6 +83,8 @@ pub struct CaptureDiagnostics {
     pub pool_peak_leases: u64,
     pub pool_exhaustions: u64,
     pub shared_capture_copies: u64,
+    /// Released copies counted in `unchanged` without waking the presenter.
+    pub shared_capture_duplicates: u64,
     pub shared_capture_bytes: u64,
     pub shared_capture_imports: u64,
     pub shared_capture_time: Duration,
@@ -158,6 +173,12 @@ where
             "direct capture requires a GPU pool, desktop source, client cursor and head 0".into(),
         );
     }
+    if let (Some(pool), Some(copier)) = (pool.as_ref(), copier.as_deref()) {
+        if config.comparison != ComparisonMode::Gpu || config.duration > Duration::from_secs(120) {
+            return Err("shared capture requires GPU comparison and at most 120 seconds".into());
+        }
+        CaptureWorker::prepare_shared(pool, copier)?;
+    }
     observer.phase("engaging")?;
     let mut session = ControlSession::engage_ella_at(&config.dock)?;
     if usize::from(config.head) >= session.connectors() {
@@ -169,9 +190,9 @@ where
     let mut card = if config.source == Source::Desktop {
         let card = if let Some(pool) = pool {
             if let Some(copier) = copier {
-                CaptureWorker::start_shared(config.card, config.cursor, edid, pool, copier)?
+                CaptureWorker::start_shared(config.card, config.cursor, edid, pool, copier, None)?
             } else {
-                CaptureWorker::start_direct(config.card, config.cursor, edid, pool)?
+                CaptureWorker::start_direct(config.card, config.cursor, edid, pool, None)?
             }
         } else {
             CaptureWorker::start(config.card, config.cursor, edid)?
@@ -196,9 +217,7 @@ where
     } else {
         vec![0; 1920 * 1088 * 3]
     };
-    let mut native_frame: Option<FrameLease> = None;
-    let mut native_changes = NativeChanges::new(session.profile());
-    let mut previous_native_cursor: Option<CursorSnapshot> = None;
+    let mut image = DirectImage::new(session.profile());
     let client_cursor = config.source == Source::Desktop && config.cursor == CursorMode::Client;
     let mut desktop_rgb = if client_cursor && !direct {
         vec![0; rgb.len()]
@@ -222,9 +241,9 @@ where
         }
         if let Some(card) = card.as_mut() {
             card.check()?;
-            let (captures, superseded) = card.totals();
+            let (captures, superseded, diagnostics) = card.totals();
             observer.capture_totals(captures, superseded);
-            observer.capture_diagnostics(card.diagnostics());
+            observer.capture_diagnostics(diagnostics);
             for event in card.events() {
                 match event {
                     DeviceEvent::Mode(mode) => {
@@ -240,15 +259,9 @@ where
                         return Err("display powered down during trial".into());
                     }
                     DeviceEvent::Ddcci(request) => {
-                        match session.ddcci(
-                            config.head,
-                            request.address,
-                            request.flags,
-                            &request.buffer,
-                        ) {
-                            Ok(response) => card.ddcci_response(response)?,
-                            Err(e) => return Err(format!("DDC/CI: {e}")),
-                        }
+                        card.ddcci(request, |address, flags, bytes| {
+                            session.try_ddcci(config.head, address, flags, bytes)
+                        })?;
                     }
                     DeviceEvent::CursorSet(image) if client_cursor => {
                         cursor.set_image(image)?;
@@ -266,110 +279,63 @@ where
             // Keep the output cadence despite late wakeups. Capture runs independently;
             // take only its newest complete surface, never a backlog of older frames.
             next_frame = advance_frame_deadline(next_frame, Instant::now(), interval);
-            let capture_started = Instant::now();
-            let mut previous_native_frame = None;
-            let mut capture = if let Some(card) = card.as_ref() {
-                if direct {
-                    if let Some((frame, stats)) = card.take_direct() {
-                        previous_native_frame = native_frame.replace(frame);
-                        stats
-                    } else {
-                        CaptureStats::default()
-                    }
-                } else {
+            let sent = if direct {
+                let sent = image.present(
+                    config.head,
+                    card.as_ref().expect("desktop capture"),
+                    &mut cursor,
+                    config.comparison,
+                    encoder,
+                    &mut session,
+                )?;
+                have_surface = image.frame.is_some();
+                sent
+            } else {
+                let capture_started = Instant::now();
+                let mut capture = if let Some(card) = card.as_ref() {
                     let target = if client_cursor {
                         &mut desktop_rgb
                     } else {
                         &mut rgb
                     };
                     card.take(target).unwrap_or_default()
+                } else {
+                    pattern(&mut rgb, pattern_index);
+                    pattern_index += 1;
+                    observer.capture_totals(pattern_index as u64, 0);
+                    CaptureStats {
+                        captured: true,
+                        content_changed: true,
+                        sequence: pattern_index as u64,
+                        elapsed: capture_started.elapsed(),
+                        ..CaptureStats::default()
+                    }
+                };
+                have_surface |= capture.captured;
+                let pixels_changed = cursor.take_changed() || capture.content_changed;
+                if client_cursor && have_surface && pixels_changed {
+                    let started = Instant::now();
+                    cursor.compose(&desktop_rgb, &mut rgb, 1920, 1080)?;
+                    capture.cursor_composite = started.elapsed();
                 }
-            } else {
-                pattern(&mut rgb, pattern_index);
-                pattern_index += 1;
-                observer.capture_totals(pattern_index as u64, 0);
-                CaptureStats {
-                    captured: true,
-                    content_changed: true,
-                    sequence: pattern_index as u64,
-                    elapsed: capture_started.elapsed(),
-                    ..CaptureStats::default()
+                if !have_surface || !(pixels_changed || session.owes_repaint(config.head)) {
+                    None
+                } else {
+                    let stats = if pixels_changed {
+                        session.present_rgb_with_encoder(config.head, 1920, 1088, &rgb, encoder)?
+                    } else {
+                        session.present_unchanged_rgb_with_encoder(
+                            config.head,
+                            1920,
+                            1088,
+                            &rgb,
+                            encoder,
+                        )?
+                    };
+                    Some((capture, stats))
                 }
             };
-            have_surface |= capture.captured;
-            let cursor_changed = cursor.take_changed();
-            let mut pixels_changed = capture.content_changed || cursor_changed;
-            let native_cursor = direct.then(|| cursor.snapshot());
-            if direct && have_surface && (capture.captured || cursor_changed) {
-                let started = Instant::now();
-                let frame = native_frame
-                    .as_ref()
-                    .ok_or("missing direct capture frame")?;
-                let snapshot = native_cursor.as_ref().expect("direct cursor snapshot");
-                let current = direct_view(frame, snapshot)?;
-                let previous = previous_native_frame
-                    .as_ref()
-                    .or(native_frame.as_ref())
-                    .zip(previous_native_cursor.as_ref())
-                    .map(|(frame, cursor)| direct_view(frame, cursor))
-                    .transpose()?;
-                pixels_changed = if config.comparison == ComparisonMode::Gpu {
-                    native_changes
-                        .update_with(
-                            previous,
-                            current,
-                            |previous, current, width, height, flags| {
-                                encoder
-                                    .compare_native_strips(previous, current, width, height, flags)
-                            },
-                        )
-                        .map_err(|e| format!("GPU native comparison: {e}"))?
-                } else {
-                    native_changes
-                        .update(previous, current)
-                        .map_err(|e| format!("native comparison: {e}"))?
-                };
-                capture.content_changed = pixels_changed;
-                // Advance even if the logical image stayed equal (e.g. pixels hidden by a
-                // cursor). The next comparison must use the newest consumed background.
-                previous_native_cursor = Some(snapshot.clone());
-                if let Some(card) = card.as_ref() {
-                    card.direct_comparison(capture.captured, pixels_changed, started.elapsed());
-                }
-            }
-            // Keep capture's four-slot pool moving while encoding/USB may wait. Only current
-            // pixels remain leased by this loop once the exact comparison has completed.
-            drop(previous_native_frame);
-            if client_cursor && !direct && have_surface && pixels_changed {
-                let started = Instant::now();
-                cursor.compose(&desktop_rgb, &mut rgb, 1920, 1080)?;
-                capture.cursor_composite = started.elapsed();
-            }
-            if have_surface && (pixels_changed || session.owes_repaint(config.head)) {
-                let stats = if direct {
-                    let frame = native_frame
-                        .as_ref()
-                        .ok_or("missing direct capture frame")?;
-                    let snapshot = native_cursor.as_ref().expect("direct cursor snapshot");
-                    session.present_native_revisions_with_encoder(
-                        config.head,
-                        direct_view(frame, snapshot)?,
-                        &native_changes,
-                        encoder,
-                    )?
-                } else if pixels_changed {
-                    session.present_rgb_with_encoder(config.head, 1920, 1088, &rgb, encoder)?
-                } else {
-                    // No new pixels, or capture already compared them equal outside its mutex.
-                    // Reuse the hashes while still paying the dock's remaining buffer copies.
-                    session.present_unchanged_rgb_with_encoder(
-                        config.head,
-                        1920,
-                        1088,
-                        &rgb,
-                        encoder,
-                    )?
-                };
+            if let Some((mut capture, stats)) = sent {
                 if stats.presentations > 0 && ready_at.is_none() {
                     ready_at = Some(Instant::now());
                     observer.phase("running")?;
@@ -409,15 +375,96 @@ where
     // The external supervisor bounds even this teardown, including libusb/Vulkan destructors.
     if let Some(card) = card.as_mut() {
         card.stop()?;
-        let (captures, superseded) = card.totals();
+        let (captures, superseded, diagnostics) = card.totals();
         observer.capture_totals(captures, superseded);
-        observer.capture_diagnostics(card.diagnostics());
+        observer.capture_diagnostics(diagnostics);
     }
     drop(card);
     if active {
         session.deactivate_mode(config.head, 1920, 1080)?;
     }
     Ok(())
+}
+
+/// One output's newest consumed background and the cursor used to compare it.
+/// The session separately tracks the last changes actually delivered over USB.
+struct DirectImage {
+    frame: Option<FrameLease>,
+    changes: NativeChanges,
+    cursor: Option<CursorSnapshot>,
+}
+
+impl DirectImage {
+    fn new(profile: crate::kvino::DockProfile) -> Self {
+        Self {
+            frame: None,
+            changes: NativeChanges::new(profile),
+            cursor: None,
+        }
+    }
+
+    fn present<E: StripEncoder>(
+        &mut self,
+        head: u8,
+        card: &CaptureWorker,
+        cursor: &mut CursorPlane,
+        comparison: ComparisonMode,
+        encoder: &mut E,
+        session: &mut ControlSession,
+    ) -> Result<Option<(CaptureStats, PresentStats)>, String>
+    where
+        E::Error: core::fmt::Display,
+    {
+        let (previous_frame, mut capture) = match card.take_direct() {
+            Some((new, stats)) => (self.frame.replace(new), stats),
+            None if card.has_pending_modeset() => return Ok(None),
+            None => (None, CaptureStats::default()),
+        };
+        let Some(frame) = self.frame.as_ref() else {
+            return Ok(None);
+        };
+        let cursor_changed = cursor.take_changed();
+        if capture.captured || cursor_changed {
+            let started = Instant::now();
+            let snapshot = cursor.snapshot();
+            let current = direct_view(frame, &snapshot)?;
+            let previous = self
+                .cursor
+                .as_ref()
+                .map(|old| direct_view(previous_frame.as_ref().unwrap_or(frame), old))
+                .transpose()?;
+            capture.content_changed = match comparison {
+                ComparisonMode::Gpu => self
+                    .changes
+                    .update_with(previous, current, |a, b, w, h, flags| {
+                        encoder.compare_native_strips(a, b, w, h, flags)
+                    })
+                    .map_err(|e| format!("GPU native comparison: {e}"))?,
+                ComparisonMode::Cpu => self
+                    .changes
+                    .update(previous, current)
+                    .map_err(|e| format!("native comparison: {e}"))?,
+            };
+            // Even a visually identical capture can change pixels under the cursor.
+            self.cursor = Some(snapshot);
+            card.direct_comparison(capture.captured, capture.content_changed, started.elapsed());
+        }
+        // Release the previous lease before waiting for encoding or a USB write.
+        drop(previous_frame);
+        if !capture.content_changed && !session.owes_repaint(head) {
+            return Ok(None);
+        }
+        let stats = session.present_native_revisions_with_encoder(
+            head,
+            direct_view(
+                frame,
+                self.cursor.as_ref().ok_or("missing cursor snapshot")?,
+            )?,
+            &self.changes,
+            encoder,
+        )?;
+        Ok(Some((capture, stats)))
+    }
 }
 
 fn direct_view<'a>(

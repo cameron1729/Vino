@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Experimental immutable DMA-buf snapshots copied by the GPU into the normal
-//! capture pool. The external producer owns source lifetime/synchronization;
-//! pool writer leases continue to own every destination write.
+//! GPU copies from the producer's original DMA-buf into a leased pool slot.
+//! The snapshot belongs to Vino only after the GPU finishes and EVDI accepts the token.
 
+mod amdgpu;
+#[cfg(test)]
+mod benchmark;
+mod quiet;
+mod sync_probe;
 use super::{CaptureAllocation, DeviceContext, GpuEncoder};
 use anyhow::{bail, ensure, Context, Result};
 use ash::vk;
@@ -62,7 +66,7 @@ fn source_key(fd: BorrowedFd<'_>) -> Result<SourceKey> {
         );
         let length = libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_END);
         ensure!(
-            length > 0,
+            length > 0 && libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_SET) == 0,
             "DMA-buf does not expose a positive allocation size"
         );
         (stat.assume_init(), length as u64)
@@ -163,6 +167,15 @@ fn wait_producer(fd: BorrowedFd<'_>) -> Result<()> {
 
 impl ImportedBuffer {
     fn new(ctx: Arc<DeviceContext>, fd: BorrowedFd<'_>, key: SourceKey) -> Result<Self> {
+        Self::with_usage(ctx, fd, key, vk::BufferUsageFlags::TRANSFER_SRC)
+    }
+
+    fn with_usage(
+        ctx: Arc<DeviceContext>,
+        fd: BorrowedFd<'_>,
+        key: SourceKey,
+        usage: vk::BufferUsageFlags,
+    ) -> Result<Self> {
         let mut result = Self {
             ctx,
             raw: vk::Buffer::null(),
@@ -177,7 +190,7 @@ impl ImportedBuffer {
                 .get_physical_device_external_buffer_properties(
                     ctx.physical,
                     &vk::PhysicalDeviceExternalBufferInfo::default()
-                        .usage(vk::BufferUsageFlags::TRANSFER_SRC)
+                        .usage(usage)
                         .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT),
                     &mut properties,
                 );
@@ -186,14 +199,14 @@ impl ImportedBuffer {
                     .external_memory_properties
                     .external_memory_features
                     .contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE),
-                "GPU cannot import DMA-buf transfer-source buffers"
+                "GPU cannot import a DMA-buf with the requested transfer usage"
             );
             let mut external = vk::ExternalMemoryBufferCreateInfo::default()
                 .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
             result.raw = ctx.device.create_buffer(
                 &vk::BufferCreateInfo::default()
                     .size(key.length)
-                    .usage(vk::BufferUsageFlags::TRANSFER_SRC)
+                    .usage(usage)
                     .sharing_mode(vk::SharingMode::EXCLUSIVE)
                     .push_next(&mut external),
                 None,
@@ -270,6 +283,40 @@ impl ImportedBuffer {
     }
 }
 
+// Each slot has a fixed destination, dimensions and destination stride.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CopyKey {
+    input: vk::Buffer,
+    stride: usize,
+    offset: u64,
+}
+
+struct CopyCommand {
+    command: vk::CommandBuffer,
+    recorded: Option<CopyKey>,
+}
+
+struct BackgroundCheck {
+    pipeline: quiet::QuietCopy,
+    recorded: Option<(CopyKey, vk::Buffer, vk::Buffer)>,
+    // After motion, use cheap transfers for a few frames before looking
+    // for a quiet desktop again. This never delays a frame or its ACK.
+    skip: u8,
+}
+
+impl CopyCommand {
+    // Only restore the key once recording, submission and the fence wait succeed.
+    fn take_recording(&mut self, key: CopyKey) -> bool {
+        self.recorded.take() == Some(key)
+    }
+
+    fn forget_import(&mut self, input: vk::Buffer) {
+        if self.recorded.is_some_and(|key| key.input == input) {
+            self.recorded = None;
+        }
+    }
+}
+
 /// Owns an independent command pool/fence and may move onto the capture thread.
 /// All queue submissions share DeviceContext's mutex; the encoder's command
 /// buffers/descriptors remain private to the encoder thread.
@@ -281,14 +328,54 @@ pub struct SharedCaptureCopier {
     stride: usize,
     allocations: Vec<Arc<CaptureAllocation>>,
     command_pool: vk::CommandPool,
-    command: vk::CommandBuffer,
+    copies: Vec<CopyCommand>,
+    background: Option<BackgroundCheck>,
+    // The synchronisation probe and private GPU producer record fresh commands.
+    scratch: vk::CommandBuffer,
     fence: vk::Fence,
-    imports: VecDeque<ImportedBuffer>,
+    // A same-device Vulkan import can keep the GEM object alive without keeping
+    // the DMA-buf file alive. Pin the inode for the lifetime of each cache key.
+    imports: VecDeque<(ImportedBuffer, OwnedFd)>,
+    implicit: bool,
     regions: Vec<vk::BufferCopy>,
 }
 
 impl GpuEncoder {
-    pub fn create_shared_capture_copier(&self) -> Result<SharedCaptureCopier> {
+    pub fn create_verified_shared_capture_copier(&self) -> Result<SharedCaptureCopier> {
+        self.verified_copier(false)
+    }
+
+    pub fn create_desktop_copier(&self) -> Result<SharedCaptureCopier> {
+        self.verified_copier(true)
+    }
+
+    fn verified_copier(&self, detect_duplicates: bool) -> Result<SharedCaptureCopier> {
+        let mut copier = self.create_shared_capture_copier()?;
+        ensure!(
+            (copier.width, copier.height) == (1920, 1080),
+            "shared capture requires a 1080p pool"
+        );
+        if detect_duplicates {
+            // The private synchronisation probe and daily capture pool
+            // both use tightly packed destinations. Source rows may be padded.
+            ensure!(
+                copier.stride == 1920 * 4,
+                "unsupported desktop output stride"
+            );
+            copier.background = Some(BackgroundCheck {
+                pipeline: quiet::QuietCopy::new(self.ctx.clone())?,
+                recorded: None,
+                skip: 0,
+            });
+        }
+        sync_probe::verify(&mut copier)
+            .context("checking implicit AMDGPU capture synchronisation")?;
+        copier.implicit = true;
+        Ok(copier)
+    }
+
+    // Only the private fixture tests may bypass the live DMA-buf checks.
+    fn create_shared_capture_copier(&self) -> Result<SharedCaptureCopier> {
         ensure!(
             self.ctx.external_memory_fd,
             "GPU lacks DMA-buf import and foreign-queue extensions"
@@ -305,9 +392,12 @@ impl GpuEncoder {
             stride: inputs.stride,
             allocations: inputs.allocations.clone(),
             command_pool: vk::CommandPool::null(),
-            command: vk::CommandBuffer::null(),
+            copies: Vec::new(),
+            background: None,
+            scratch: vk::CommandBuffer::null(),
             fence: vk::Fence::null(),
             imports: VecDeque::new(),
+            implicit: false,
             regions: Vec::with_capacity(inputs.visible_height),
         };
         unsafe {
@@ -317,12 +407,20 @@ impl GpuEncoder {
                     .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
                 None,
             )?;
-            copier.command = copier.ctx.device.allocate_command_buffers(
+            let mut commands = copier.ctx.device.allocate_command_buffers(
                 &vk::CommandBufferAllocateInfo::default()
                     .command_pool(copier.command_pool)
                     .level(vk::CommandBufferLevel::PRIMARY)
-                    .command_buffer_count(1),
-            )?[0];
+                    .command_buffer_count(u32::try_from(inputs.allocations.len() + 1)?),
+            )?;
+            copier.scratch = commands.pop().context("missing scratch command buffer")?;
+            copier.copies = commands
+                .into_iter()
+                .map(|command| CopyCommand {
+                    command,
+                    recorded: None,
+                })
+                .collect();
             copier.fence = copier
                 .ctx
                 .device
@@ -344,9 +442,10 @@ impl SharedCaptureCopier {
             "shared copy writer belongs to another capture pool"
         );
         let required = validate_layout(&source, self.width, self.height)?;
+        let slot = writer.slot_id() as usize;
         let target = self
             .allocations
-            .get(writer.slot_id() as usize)
+            .get(slot)
             .context("invalid capture writer slot")?;
         ensure!(
             writer.pixels_mut().as_mut_ptr() == target.0.mapped,
@@ -357,48 +456,233 @@ impl SharedCaptureCopier {
             source.size <= key.length && required <= source.size,
             "shared framebuffer pixels exceed the declared DMA-buf allocation"
         );
+        ensure!(
+            source.producer_fence.is_some() == self.implicit,
+            "unexpected shared capture synchronisation mode"
+        );
         if let Some(fence) = source.producer_fence {
+            ensure!(
+                source.offset == 0
+                    && source.size == key.length
+                    && (7680..=8192).contains(&source.stride)
+                    && (source.stride as u64 * 1080..=source.stride as u64 * 1088 + 65535)
+                        .contains(&key.length),
+                "unsupported original AMDGPU framebuffer layout"
+            );
             wait_producer(fence)?;
         }
-        let index = self.imports.iter().position(|entry| entry.key == key);
+        let index = self.imports.iter().position(|(entry, _)| entry.key == key);
         let imported = index.is_none();
         let index = if let Some(index) = index {
             index
         } else {
-            let buffer = ImportedBuffer::new(self.ctx.clone(), source.fd, key)?;
+            if self.implicit {
+                amdgpu::check_source(
+                    &self.ctx.instance.raw,
+                    self.ctx.physical,
+                    source.fd,
+                    key.length,
+                )?;
+            }
+            let buffer = if self.background.is_some() {
+                ImportedBuffer::with_usage(
+                    self.ctx.clone(),
+                    source.fd,
+                    key,
+                    vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::STORAGE_BUFFER,
+                )?
+            } else {
+                ImportedBuffer::new(self.ctx.clone(), source.fd, key)?
+            };
+            let retained = source.fd.try_clone_to_owned()?;
             if self.imports.len() == MAX_IMPORTS {
+                // Destroying the buffer invalidates its recordings. The driver
+                // may reuse the same handle for an unrelated import later.
+                for copy in &mut self.copies {
+                    copy.forget_import(self.imports[0].0.raw);
+                }
+                if let Some(check) = &mut self.background {
+                    check.recorded = None;
+                }
                 self.imports.pop_front();
             }
-            self.imports.push_back(buffer);
+            self.imports.push_back((buffer, retained));
             self.imports.len() - 1
         };
-        let input = &self.imports[index];
-        self.regions.clear();
+        let input = &self.imports[index].0;
+        let copy = CopyKey {
+            input: input.raw,
+            stride: source.stride,
+            offset: source.offset,
+        };
+        let command = self.copies[slot].command;
         let row_bytes = self.width * 4;
-        if source.stride == row_bytes && self.stride == row_bytes {
-            self.regions.push(
-                vk::BufferCopy::default()
-                    .src_offset(source.offset)
-                    .size((row_bytes * self.height) as u64),
-            );
-        } else {
-            for y in 0..self.height {
+        let baseline = self.background.as_mut().and_then(|check| {
+            if check.skip == 0 {
+                writer.baseline_frame()
+            } else {
+                check.skip -= 1;
+                None
+            }
+        });
+        if let Some(baseline) = baseline {
+            // Both leases stay live until the GPU is done. Neither capture
+            // events nor allocation IDs alone can establish pixel equality.
+            let prior = self.allocations[baseline.slot_id() as usize].0.raw;
+            let output = target.0.raw;
+            let same_background = self.compare_copy(copy, prior, output, None)?.0;
+            return Ok(SharedCopyStats {
+                elapsed: started.elapsed(),
+                bytes: (row_bytes * self.height) as u64,
+                imports: u64::from(imported),
+                same_background,
+            });
+        }
+        if !self.copies[slot].take_recording(copy) {
+            self.regions.clear();
+            if source.stride == row_bytes && self.stride == row_bytes {
                 self.regions.push(
                     vk::BufferCopy::default()
-                        .src_offset(source.offset + (source.stride * y) as u64)
-                        .dst_offset((self.stride * y) as u64)
-                        .size(row_bytes as u64),
+                        .src_offset(source.offset)
+                        .size((row_bytes * self.height) as u64),
                 );
+            } else {
+                for y in 0..self.height {
+                    self.regions.push(
+                        vk::BufferCopy::default()
+                            .src_offset(source.offset + (source.stride * y) as u64)
+                            .dst_offset((self.stride * y) as u64)
+                            .size(row_bytes as u64),
+                    );
+                }
+            }
+            self.record_copy(command, input, target.0.raw)?;
+        }
+        self.submit(command, None)?;
+        self.copies[slot].recorded = Some(copy);
+        Ok(SharedCopyStats {
+            elapsed: started.elapsed(),
+            bytes: (row_bytes * self.height) as u64,
+            imports: u64::from(imported),
+            same_background: false,
+        })
+    }
+
+    fn compare_copy(
+        &mut self,
+        key: CopyKey,
+        prior: vk::Buffer,
+        output: vk::Buffer,
+        probe: Option<BorrowedFd<'_>>,
+    ) -> Result<(bool, bool)> {
+        ensure!(
+            key.offset == 0,
+            "comparison requires a whole AMDGPU framebuffer"
+        );
+        let check = self
+            .background
+            .as_mut()
+            .context("missing capture comparison pipeline")?;
+        let recording = (key, prior, output);
+        // There is just one descriptor set, matched to the scratch command.
+        if check.recorded.take() != Some(recording) || probe.is_some() {
+            let cmd = self.scratch;
+            unsafe {
+                let d = &self.ctx.device;
+                d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())?;
+                d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())?;
+                let source = vk::BufferMemoryBarrier::default()
+                    .buffer(key.input)
+                    .size(vk::WHOLE_SIZE)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
+                    .dst_queue_family_index(self.ctx.family)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ);
+                let local = vk::BufferMemoryBarrier::default()
+                    .size(vk::WHOLE_SIZE)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED);
+                d.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::TRANSFER
+                        | vk::PipelineStageFlags::COMPUTE_SHADER
+                        | vk::PipelineStageFlags::HOST,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[
+                        source,
+                        local
+                            .buffer(prior)
+                            .src_access_mask(
+                                vk::AccessFlags::TRANSFER_WRITE
+                                    | vk::AccessFlags::SHADER_WRITE
+                                    | vk::AccessFlags::HOST_WRITE,
+                            )
+                            .dst_access_mask(vk::AccessFlags::SHADER_READ),
+                    ],
+                    &[],
+                );
+                check
+                    .pipeline
+                    .record(cmd, key.input, prior, output, key.stride, self.stride)?;
+                d.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::HOST | vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[
+                        local
+                            .buffer(output)
+                            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                            .dst_access_mask(
+                                vk::AccessFlags::HOST_READ | vk::AccessFlags::SHADER_READ,
+                            ),
+                        local
+                            .buffer(key.input)
+                            .src_queue_family_index(self.ctx.family)
+                            .dst_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
+                            .src_access_mask(vk::AccessFlags::SHADER_READ),
+                    ],
+                    &[],
+                );
+                d.end_command_buffer(cmd)?;
             }
         }
+        let pending = self.submit(self.scratch, probe)?;
+        let check = self.background.as_mut().unwrap();
+        let same = check.pipeline.identical()?;
+        if probe.is_none() {
+            check.recorded = Some(recording);
+            check.skip = if same { 0 } else { 7 };
+        }
+        Ok((same, pending))
+    }
+
+    fn submit_copy(
+        &mut self,
+        input: &ImportedBuffer,
+        output: vk::Buffer,
+        probe: Option<BorrowedFd<'_>>,
+    ) -> Result<bool> {
+        if let Some(check) = &mut self.background {
+            check.recorded = None;
+        }
+        self.record_copy(self.scratch, input, output)?;
+        self.submit(self.scratch, probe)
+    }
+
+    fn record_copy(
+        &self,
+        command: vk::CommandBuffer,
+        input: &ImportedBuffer,
+        output: vk::Buffer,
+    ) -> Result<()> {
         unsafe {
             let d = &self.ctx.device;
-            d.reset_command_buffer(self.command, vk::CommandBufferResetFlags::empty())?;
-            d.begin_command_buffer(
-                self.command,
-                &vk::CommandBufferBeginInfo::default()
-                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-            )?;
+            d.reset_command_buffer(command, vk::CommandBufferResetFlags::empty())?;
+            // The fence completes before reuse, so no simultaneous submissions.
+            d.begin_command_buffer(command, &vk::CommandBufferBeginInfo::default())?;
             let acquire = [vk::BufferMemoryBarrier::default()
                 .buffer(input.raw)
                 .offset(0)
@@ -408,7 +692,7 @@ impl SharedCaptureCopier {
                 .src_access_mask(vk::AccessFlags::empty())
                 .dst_access_mask(vk::AccessFlags::TRANSFER_READ)];
             d.cmd_pipeline_barrier(
-                self.command,
+                command,
                 vk::PipelineStageFlags::TOP_OF_PIPE,
                 vk::PipelineStageFlags::TRANSFER,
                 vk::DependencyFlags::empty(),
@@ -416,9 +700,9 @@ impl SharedCaptureCopier {
                 &acquire,
                 &[],
             );
-            d.cmd_copy_buffer(self.command, input.raw, target.0.raw, &self.regions);
+            d.cmd_copy_buffer(command, input.raw, output, &self.regions);
             let after = [vk::BufferMemoryBarrier::default()
-                .buffer(target.0.raw)
+                .buffer(output)
                 .offset(0)
                 .size(vk::WHOLE_SIZE)
                 .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
@@ -426,7 +710,7 @@ impl SharedCaptureCopier {
                 .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
                 .dst_access_mask(vk::AccessFlags::HOST_READ | vk::AccessFlags::SHADER_READ)];
             d.cmd_pipeline_barrier(
-                self.command,
+                command,
                 vk::PipelineStageFlags::TRANSFER,
                 vk::PipelineStageFlags::HOST | vk::PipelineStageFlags::COMPUTE_SHADER,
                 vk::DependencyFlags::empty(),
@@ -443,7 +727,7 @@ impl SharedCaptureCopier {
                 .src_access_mask(vk::AccessFlags::TRANSFER_READ)
                 .dst_access_mask(vk::AccessFlags::empty())];
             d.cmd_pipeline_barrier(
-                self.command,
+                command,
                 vk::PipelineStageFlags::TRANSFER,
                 vk::PipelineStageFlags::BOTTOM_OF_PIPE,
                 vk::DependencyFlags::empty(),
@@ -451,9 +735,17 @@ impl SharedCaptureCopier {
                 &release,
                 &[],
             );
-            d.end_command_buffer(self.command)?;
+            d.end_command_buffer(command)?;
+        }
+        Ok(())
+    }
+
+    fn submit(&self, command: vk::CommandBuffer, probe: Option<BorrowedFd<'_>>) -> Result<bool> {
+        let observed;
+        unsafe {
+            let d = &self.ctx.device;
             d.reset_fences(&[self.fence])?;
-            let commands = [self.command];
+            let commands = [command];
             let submitted = {
                 let _guard = self
                     .ctx
@@ -470,6 +762,8 @@ impl SharedCaptureCopier {
                 let _ = self.ctx.wait_idle();
                 bail!("submitting shared framebuffer GPU copy: {error:?}");
             }
+            // Never propagate an observation error before draining the GPU.
+            observed = probe.map(sync_probe::observe);
             if let Err(error) = d.wait_for_fences(&[self.fence], true, WAIT_NS) {
                 // Never return a writer to the pool while the device can still write it.
                 let _ = self.ctx.wait_idle();
@@ -484,15 +778,21 @@ impl SharedCaptureCopier {
                 == 0,
             "Vulkan validation reported an error during shared capture"
         );
-        Ok(SharedCopyStats {
-            elapsed: started.elapsed(),
-            bytes: (row_bytes * self.height) as u64,
-            imports: u64::from(imported),
-        })
+        if let Some(observation) = observed {
+            let (fence, pending) = observation?;
+            wait_producer(fence.as_fd())?;
+            Ok(pending)
+        } else {
+            Ok(false)
+        }
     }
 }
 
 impl SharedCaptureCopy for SharedCaptureCopier {
+    fn pool_id(&self) -> u64 {
+        self.pool_id
+    }
+
     fn copy_frame(
         &mut self,
         source: SharedFramebuffer<'_>,
@@ -836,7 +1136,7 @@ pub fn self_test(device: Option<usize>, validation: bool) -> Result<SelfTestRepo
         .into_iter()
         .enumerate()
     {
-        fill_fixture_on_gpu(&mut copier, &fixture, pattern, index != 0)?;
+        fill_fixture_on_gpu(&mut copier, &fixture.buffer, pattern, index != 0)?;
         let mut writer = pool.acquire().map_err(anyhow::Error::msg)?;
         let stats = copier.copy_frame(
             SharedFramebuffer {
@@ -865,9 +1165,9 @@ pub fn self_test(device: Option<usize>, validation: bool) -> Result<SelfTestRepo
             }])
             .map_err(anyhow::Error::msg)?
             .context("GPU-produced copy failed to publish")?;
-        for pixel in frame.pixels()[..width * height * 4].chunks_exact(4) {
+        for pixel in frame.pixels()[..width * height * 4].as_chunks::<4>().0 {
             ensure!(
-                pixel == pattern.to_le_bytes(),
+                *pixel == pattern.to_le_bytes(),
                 "cached import observed stale GPU-producer pixels"
             );
         }
@@ -895,13 +1195,16 @@ pub fn self_test(device: Option<usize>, validation: bool) -> Result<SelfTestRepo
 /// actual external memory visibility comes from the FOREIGN ownership barriers.
 fn fill_fixture_on_gpu(
     copier: &mut SharedCaptureCopier,
-    fixture: &ExportedFixture,
+    fixture: &ImportedBuffer,
     value: u32,
     acquire: bool,
 ) -> Result<()> {
+    if let Some(check) = &mut copier.background {
+        check.recorded = None;
+    }
     unsafe {
         let d = &copier.ctx.device;
-        let command = copier.command;
+        let command = copier.scratch;
         d.reset_command_buffer(command, vk::CommandBufferResetFlags::empty())?;
         d.begin_command_buffer(
             command,
@@ -910,7 +1213,7 @@ fn fill_fixture_on_gpu(
         )?;
         if acquire {
             let barriers = [vk::BufferMemoryBarrier::default()
-                .buffer(fixture.buffer.raw)
+                .buffer(fixture.raw)
                 .offset(0)
                 .size(vk::WHOLE_SIZE)
                 .src_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
@@ -927,9 +1230,9 @@ fn fill_fixture_on_gpu(
                 &[],
             );
         }
-        d.cmd_fill_buffer(command, fixture.buffer.raw, 0, vk::WHOLE_SIZE, value);
+        d.cmd_fill_buffer(command, fixture.raw, 0, vk::WHOLE_SIZE, value);
         let barriers = [vk::BufferMemoryBarrier::default()
-            .buffer(fixture.buffer.raw)
+            .buffer(fixture.raw)
             .offset(0)
             .size(vk::WHOLE_SIZE)
             .src_queue_family_index(copier.ctx.family)
@@ -975,7 +1278,44 @@ fn fill_fixture_on_gpu(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ash::vk::Handle;
     use std::os::fd::AsFd;
+
+    #[test]
+    fn replay_requires_a_completed_copy_with_the_same_import_and_layout() {
+        let key = CopyKey {
+            input: vk::Buffer::from_raw(1),
+            stride: 544,
+            offset: 256,
+        };
+        let other = vk::Buffer::from_raw(2);
+        let recorded = || CopyCommand {
+            command: vk::CommandBuffer::null(),
+            recorded: Some(key),
+        };
+        let mut copy = recorded();
+        copy.forget_import(other);
+        assert!(copy.take_recording(key));
+        // A failed submission leaves the recording unavailable for reuse.
+        assert!(!copy.take_recording(key));
+
+        for changed in [
+            CopyKey {
+                input: other,
+                ..key
+            },
+            CopyKey { stride: 512, ..key },
+            CopyKey { offset: 0, ..key },
+        ] {
+            let mut copy = recorded();
+            assert!(!copy.take_recording(changed));
+            assert!(!copy.take_recording(key));
+        }
+
+        let mut copy = recorded();
+        copy.forget_import(key.input);
+        assert!(!copy.take_recording(key));
+    }
 
     #[test]
     fn source_extent_checks_layout_and_integer_overflow() {

@@ -44,8 +44,19 @@ struct Instance {
     _entry: Entry,
     raw: ash::Instance,
     debug: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
-    errors: Box<AtomicUsize>,
+    errors: Arc<AtomicUsize>,
 }
+
+/// Read-only observation of a Vulkan instance while its encoder is busy.
+/// A retained counter holds no device resources.
+pub struct ValidationCounter(Arc<AtomicUsize>);
+
+impl ValidationCounter {
+    pub fn errors(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
 unsafe extern "system" fn debug_callback(
     severity: vk::DebugUtilsMessageSeverityFlagsEXT,
     _kind: vk::DebugUtilsMessageTypeFlagsEXT,
@@ -67,7 +78,7 @@ impl Instance {
     fn new(validation: bool) -> Result<Self> {
         unsafe {
             let entry = Entry::load().context("loading the Vulkan loader")?;
-            let errors = Box::new(AtomicUsize::new(0));
+            let errors = Arc::new(AtomicUsize::new(0));
             let layer = c"VK_LAYER_KHRONOS_validation";
             if validation {
                 ensure!(
@@ -436,6 +447,16 @@ pub struct GpuEncoder {
 }
 impl GpuEncoder {
     pub fn new(index: Option<usize>, validation: bool) -> Result<Self> {
+        Self::create(index, validation, true)
+    }
+
+    /// Live desktops need completion fences and counters, but do not consume
+    /// device timestamps. Avoid recording and reading queries every frame.
+    pub fn desktop(index: Option<usize>, validation: bool) -> Result<Self> {
+        Self::create(index, validation, false)
+    }
+
+    fn create(index: Option<usize>, validation: bool, timestamps: bool) -> Result<Self> {
         let instance = Instance::new(validation)?;
         let available = instance.devices()?;
         let (physical, info) = available
@@ -523,7 +544,11 @@ impl GpuEncoder {
                     external_memory_fd,
                     queue_lock: Mutex::new(()),
                 }),
-                queues[family as usize].timestamp_valid_bits,
+                if timestamps {
+                    queues[family as usize].timestamp_valid_bits
+                } else {
+                    0
+                },
             )
         };
         let mut result = Self {
@@ -645,6 +670,20 @@ impl GpuEncoder {
     pub fn validation_errors(&self) -> usize {
         self.ctx.instance.errors.load(Ordering::Relaxed)
     }
+    pub fn validation_counter(&self) -> ValidationCounter {
+        ValidationCounter(self.ctx.instance.errors.clone())
+    }
+    /// Create the comparison pipeline before the worker takes over the display.
+    pub fn prepare_comparison(&mut self) -> Result<()> {
+        if self.comparison.is_none() {
+            self.comparison = Some(comparison::Comparison::new(
+                self.ctx.clone(),
+                self.timestamp_bits,
+            )?);
+        }
+        Ok(())
+    }
+
     /// Compare immutable native capture slots exactly on the GPU. Output flags
     /// are row-major 64x16 strips; this never uploads desktop pixels. The caller
     /// keeps both originating leases alive through this synchronous fence wait.
@@ -673,12 +712,7 @@ impl GpuEncoder {
         });
         let [previous_input, current_input] = inputs;
         let inputs = [previous_input?, current_input?];
-        if self.comparison.is_none() {
-            self.comparison = Some(comparison::Comparison::new(
-                self.ctx.clone(),
-                self.timestamp_bits,
-            )?);
-        }
+        self.prepare_comparison()?;
         let stages = self
             .comparison
             .as_mut()
@@ -751,8 +785,8 @@ impl GpuEncoder {
                 buffer.host_cached,
                 "direct capture requires cached, coherent host-visible Vulkan memory"
             );
-            // No other owners or GPU readers exist until the pool is published.
-            unsafe { ptr::write_bytes(buffer.mapped, 0, size) };
+            // CapturePool::new clears the entire mapped range, including
+            // padding, before publishing any slot. Avoid a second CPU pass.
             allocations.push(Arc::new(CaptureAllocation(buffer)));
         }
         let storage: Vec<Arc<dyn CaptureStorage>> = allocations

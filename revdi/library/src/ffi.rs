@@ -34,11 +34,16 @@ extern "C" {
 
 pub const O_RDWR: c_int = 0o2;
 pub const POLLIN: i16 = 0x0001;
+pub const POLLERR: i16 = 0x0008;
+pub const POLLHUP: i16 = 0x0010;
+pub const POLLNVAL: i16 = 0x0020;
 pub const PROT_READ: c_int = 0x1;
 pub const MAP_SHARED: c_int = 0x1;
 pub const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void;
 
 pub const EINTR: c_int = 4;
+pub const EIO: c_int = 5;
+pub const EPROTO: c_int = 71;
 pub const EAGAIN: c_int = 11;
 pub const EACCES: c_int = 13;
 

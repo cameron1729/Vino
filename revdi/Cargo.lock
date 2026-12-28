@@ -562,6 +562,9 @@ dependencies = [
 [[package]]
 name = "revdi"
 version = "1.15.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "rsa"

@@ -8,6 +8,7 @@
 use crate::kvino;
 use crate::kvino::DockProfile;
 use crate::MAX_CONNECTORS;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use vino_driver::{Dock, Error as UsbError};
 
@@ -97,6 +98,8 @@ fn setup_finalizers(
 /// One authenticated userspace control session.
 pub struct ControlSession {
     dock: Dock,
+    // A failed transfer can leave the shared pipe in an unknown state.
+    transport_failed: std::sync::atomic::AtomicBool,
     /// What this dock is, out of the driver's own profile table: strip size, record framing,
     /// delivery counts, endpoints and every other per-dock fact this session reads.
     profile: DockProfile,
@@ -113,6 +116,9 @@ pub struct ControlSession {
     mode_restate_owed: [bool; MAX_CONNECTORS],
     /// Ella starts blanked; release it after the carrier and two picture presentations.
     unblank_owed: [bool; MAX_CONNECTORS],
+    /// A daily lock holds even a newly activated head blank until every
+    /// awake head has replaced all three slots with confirmed fresh images.
+    desktop_covered: bool,
     /// The mode each connector was last programmed with, which its stream reports restate.
     programmed_mode: [(u16, u16); MAX_CONNECTORS],
     /// Which connectors currently hold a programmed mode.
@@ -130,6 +136,13 @@ pub struct ControlSession {
     /// Reused only after submission (including timeout retries) has drained every USB transfer.
     /// One pool serves all heads because a session presents them sequentially.
     frame_packets: FramePackets,
+    /// Bounded dual-output trials yield the shared endpoint after each slot.
+    interleave: bool,
+    /// Set by the desktop watcher independently of the GPU and USB threads.
+    session_end: Option<Arc<OnceLock<Instant>>>,
+    // Only collect monitor notices in a running dual session. Keep at most
+    // one outstanding identity check across the shared control endpoint.
+    notices: Downstream,
     /// Per-head content shadow and retransmit ledger; see [`crate::scanout`].
     scanout: [crate::scanout::HeadScanout; MAX_CONNECTORS],
     /// The cursor each connector was last given, so a mode set can put it back.
@@ -186,7 +199,7 @@ impl ControlSession {
         Self::engage_opened(dock, profile)
     }
 
-    /// The bounded single-head trial only supports the explicitly selected Ella dock.
+    /// Supervised trials only support the explicitly selected Ella dock.
     pub fn engage_ella_at(port: &str) -> Result<Self, String> {
         let profile = DockProfile::for_family(kvino::Family::Ella).expect("Ella profile");
         let dock = Dock::open_ella_at(
@@ -212,6 +225,7 @@ impl ControlSession {
         }
         let mut session = Self {
             dock,
+            transport_failed: false.into(),
             profile,
             keys,
             wire_seq,
@@ -220,11 +234,15 @@ impl ControlSession {
             setup_edids: core::array::from_fn(|_| None),
             mode_restate_owed: [false; MAX_CONNECTORS],
             unblank_owed: [false; MAX_CONNECTORS],
+            desktop_covered: false,
             programmed_mode: [(0, 0); MAX_CONNECTORS],
             mode_active: [false; MAX_CONNECTORS],
             video_seal_seq: [0; MAX_CONNECTORS],
             frame_seq: [0; MAX_CONNECTORS],
             frame_packets: FramePackets::default(),
+            interleave: false,
+            session_end: None,
+            notices: Downstream::default(),
             scanout: core::array::from_fn(|_| crate::scanout::HeadScanout::new(profile)),
             cursor_shot: core::array::from_fn(|_| None),
         };
@@ -232,6 +250,29 @@ impl ControlSession {
             session.setup_shared_streams()?;
         }
         Ok(session)
+    }
+
+    /// Enable single-slot delivery only for Ella's shared transport and
+    /// measured three-slot presentation rules.
+    #[cfg(feature = "revdi")]
+    pub(crate) fn interleave_ella_outputs(
+        &mut self,
+        end: Arc<OnceLock<Instant>>,
+    ) -> Result<(), String> {
+        if self.connectors() != 2
+            || !self.profile.video_on_ctrl_pipe()
+            || self.profile.delta_presentations() != 1
+            || self.profile.keyframe_presentations() != 3
+            || self.profile.dock_buffers() != 3
+            || self.profile.damage_frames() != 3
+        {
+            return Err(
+                "dual output requires a two-connector Ella with three rotating buffers".into(),
+            );
+        }
+        self.interleave = true;
+        self.session_end = Some(end);
+        Ok(())
     }
 
     /// How many connectors this dock actually backs. Every per-head loop is bounded by this,
@@ -357,17 +398,108 @@ impl ControlSession {
         self.poll_status()
     }
 
-    /// Consume replies already collected by libusb while video was in flight. This sends no
-    /// control traffic and does not wait for USB; firmware diagnostic pushes otherwise sit queued
-    /// until the next keepalive, which can be later than a failed frame.
-    pub fn drain_pending_replies(&self) -> Result<(), String> {
+    /// Collect queued replies without blocking or sending extra control traffic.
+    pub fn drain_pending_replies(&mut self) -> Result<(), String> {
         for _ in 0..64 {
-            let Some(reply) = receive_optional(&self.dock, Duration::ZERO)? else {
+            let next = self.notices.next_reply(
+                || receive_optional(&self.dock, Duration::ZERO),
+                || {
+                    self.dock
+                        .poll_events()
+                        .map_err(|e| format!("poll control replies: {e}"))
+                },
+            );
+            let Some(reply) = self.transfer(next)? else {
                 break;
             };
-            trace_control_reply(&self.keys, &reply);
+            self.observe_reply(&reply);
         }
         Ok(())
+    }
+
+    fn transfer<T>(&self, result: Result<T, String>) -> Result<T, String> {
+        if result.is_err() {
+            self.transport_failed
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        result
+    }
+
+    #[cfg(feature = "revdi")]
+    pub(crate) fn blank_dual(&mut self) -> Result<[bool; 2], String> {
+        let active = [self.mode_active[0], self.mode_active[1]];
+        for (head, &enabled) in active.iter().enumerate() {
+            if self
+                .transport_failed
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                return Err("cannot confirm blanking after a transport failure".into());
+            }
+            if enabled {
+                self.deactivate_mode(head as u8, 1920, 1080)?;
+            }
+        }
+        Ok(active)
+    }
+
+    /// During a live lock, leave the stream, sink power and sequence numbers
+    /// alone. Only the dual scheduler can release this blank, after replacing
+    /// all three slots on both heads. Normal shutdown still powers down.
+    #[cfg(feature = "revdi")]
+    pub(crate) fn cover_desktop(&mut self, hide: bool) -> Result<bool, String> {
+        if !self.interleave
+            || self.mode_active[..2] != [true, true]
+            || self.unblank_owed[..2] != [false, false]
+        {
+            return Err("screen lock requires two fully active Ella outputs".into());
+        }
+        for head in 0..2 {
+            if !hide && self.video_interrupted() {
+                return Ok(false);
+            }
+            self.send_marker(head, 0x2f, u8::from(hide))?;
+        }
+        Ok(true)
+    }
+
+    /// A screen can enter DPMS at any point in an ordinary session. Keep
+    /// sleeping heads powered down and cover every active or waking head.
+    #[cfg(feature = "revdi")]
+    pub(crate) fn cover_daily(&mut self, hide: bool) -> Result<bool, String> {
+        if !self.interleave {
+            return Err("daily lock requires a dual Ella session".into());
+        }
+        self.desktop_covered = true;
+        for head in 0..2 {
+            if !self.mode_active[head] {
+                continue;
+            }
+            if !hide && self.video_interrupted() {
+                return Ok(false);
+            }
+            self.send_marker(head as u8, 0x2f, u8::from(hide))?;
+            if !hide && self.unblank_owed[head] {
+                self.send_marker(head as u8, 0x2e, 0)?;
+                self.unblank_owed[head] = false;
+            }
+        }
+        self.desktop_covered = hide;
+        Ok(true)
+    }
+
+    #[cfg(feature = "revdi")]
+    pub(crate) fn video_interrupted(&self) -> bool {
+        self.session_end
+            .as_ref()
+            .is_some_and(|guard| guard.get().is_some())
+    }
+
+    #[cfg(feature = "revdi")]
+    pub(crate) fn resume_video(&mut self, next: Arc<OnceLock<Instant>>) {
+        self.session_end = Some(next);
+        for scanout in &mut self.scanout[..2] {
+            scanout.owe_keyframe();
+        }
     }
 
     /// Borrow the transport for video submission.
@@ -869,7 +1001,13 @@ impl ControlSession {
         let usb_started = Instant::now();
         let sequence = self.frame_seq[head_index];
         let mode = self.programmed_mode[head_index];
-        let next_sequence = deliver_presentations(frame.presentations, sequence, |seq| {
+        let copies = if self.interleave {
+            1
+        } else {
+            frame.presentations
+        };
+        let mut cancelled = false;
+        let delivery = deliver_presentations(copies, sequence, |seq| {
             // Native Ella separates ring copies by one display period on the shared pipe.
             if seq != sequence && self.profile.video_on_ctrl_pipe() {
                 std::thread::sleep(Duration::from_millis(self.profile.frame_period_ms() as u64));
@@ -877,24 +1015,50 @@ impl ControlSession {
             let report = self.frame_report(head, mode, seq)?;
             self.frame_packets
                 .rebuild(self.profile, &[], &report, &frame.records, head, seq);
-            let sent = self.submit_video(head, self.frame_packets.chunks());
+            // A lock may have arrived during comparison, encoding or packing.
+            // The dual path sends one slot at a time and never retries it.
+            let Some(sent) = while_session_active(self.session_end.as_deref(), || {
+                self.submit_video(head, self.frame_packets.chunks())
+            }) else {
+                cancelled = true;
+                return Ok(());
+            };
             // Keep the original transfer error even if the device disappeared during diagnosis.
-            let _ = self.drain_pending_replies();
+            let drained = self.drain_pending_replies();
             sent?;
+            drained?;
             stats.bytes += self.frame_packets.bytes;
+            if self.desktop_covered
+                || self
+                    .session_end
+                    .as_ref()
+                    .is_some_and(|end| end.get().is_some())
+            {
+                // A write already handed to USB can finish after the lock.
+                // Keep pending blanks through a lock repaint, including DPMS wake.
+                return Ok(());
+            }
             let mut unblank_owed = self.unblank_owed[head_index];
             finish_ella_activation(&mut unblank_owed, seq, |sub, state| {
                 self.send_marker(head, sub, state)
             })?;
             self.unblank_owed[head_index] = unblank_owed;
             Ok(())
-        })?;
+        });
+        if cancelled {
+            // Never advance a slot for a discarded frame. Continuing after
+            // a lock requires a fresh comparison domain on both heads.
+            return Ok(stats);
+        }
+        commit_delivery(
+            &mut self.scanout[head_index],
+            &plan,
+            &mut self.frame_seq[head_index],
+            delivery,
+            self.interleave,
+        )?;
         stats.usb_time = usb_started.elapsed();
-        stats.presentations = frame.presentations;
-        self.frame_seq[head_index] = next_sequence;
-        // Published only now: every early return and transport error above deliberately leaves the
-        // previous dock-visible state intact, so the next frame repairs it.
-        self.scanout[head_index].presented(&plan);
+        stats.presentations = copies;
         // The live loop owns the profile's keepalive interval. An inline poll on Ella inserts a
         // control transaction into every frame boundary, where its vendor leaves the pipe quiet.
         if !self.profile.video_on_ctrl_pipe() {
@@ -1047,25 +1211,102 @@ impl ControlSession {
         flags: u16,
         payload: &[u8],
     ) -> Result<Vec<u8>, String> {
-        const I2C_M_RD: u16 = 0x0001;
+        self.try_ddcci(head, address, flags, payload)?
+            .ok_or_else(|| "unsupported or unanswered DDC/CI request".to_string())
+    }
 
+    /// Unsupported monitor requests and missing replies are local failures.
+    /// A transport failure still ends the session so the supervisor can recover.
+    pub(crate) fn try_ddcci(
+        &mut self,
+        head: u8,
+        address: u16,
+        flags: u16,
+        payload: &[u8],
+    ) -> Result<Option<Vec<u8>>, String> {
+        const I2C_M_RD: u16 = 1;
         if address != crate::ddcci::I2C_ADDR {
-            return Err(format!("unsupported DDC/CI address {address:#04x}"));
+            return Ok(None);
         }
         if flags & I2C_M_RD == 0 {
-            let message = crate::ddcci::forward(self.inner_counter, head, payload)
-                .map_err(build_error("DDC/CI write"))?;
+            let Ok(message) = crate::ddcci::forward(self.inner_counter, head, payload) else {
+                return Ok(None);
+            };
             self.send_control(0x36, &message)?;
-            return Ok(Vec::new());
+            return Ok(Some(Vec::new()));
         }
+        let counter = self.inner_counter;
+        let message = crate::ddcci::read_request(counter, head);
+        let deadline = Instant::now() + REPLY_TIMEOUT;
+        let mut next = self.send_control(0x15, &message)?;
+        while let Some(reply) = next {
+            if kvino::decode_in_lenient(&self.keys.control_key, &self.keys.control_nonce, &reply)
+                == Some((0x20, 0x25, counter))
+            {
+                return Ok(crate::ddcci::parse_reply(
+                    &self.keys.control_key,
+                    &self.keys.control_nonce,
+                    &reply,
+                )
+                .ok()
+                .flatten()
+                .filter(|bytes| bytes.len() == payload.len()));
+            }
+            let Some(wait) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            next = self.transfer(receive_optional(&self.dock, wait))?;
+            if let Some(frame) = &next {
+                self.observe_reply(frame);
+            }
+        }
+        Ok(None)
+    }
 
-        let message = crate::ddcci::read_request(self.inner_counter, head);
-        let reply = self
-            .send_control(0x15, &message)?
-            .ok_or_else(|| "dock did not return a DDC/CI read reply".to_string())?;
-        crate::ddcci::parse_reply(&self.keys.control_key, &self.keys.control_nonce, &reply)
-            .map_err(build_error("DDC/CI reply"))?
-            .ok_or_else(|| "dock returned an invalid DDC/CI read reply".to_string())
+    fn observe_reply(&mut self, reply: &[u8]) {
+        if !self.interleave {
+            trace_control_reply(&self.keys, reply);
+            return;
+        }
+        let header =
+            kvino::decode_in_lenient(&self.keys.control_key, &self.keys.control_nonce, reply);
+        trace_decoded(&self.keys, reply, header);
+        self.notices.observe(header, || {
+            kvino::parse_edid_from_reply(&self.keys.control_key, &self.keys.control_nonce, reply)
+                .ok()
+                .flatten()
+        });
+    }
+
+    #[cfg(feature = "revdi")]
+    pub(crate) fn downstream_changed(&mut self) -> bool {
+        std::mem::take(&mut self.notices.changed)
+    }
+
+    #[cfg(feature = "revdi")]
+    pub(crate) fn request_monitor_identity(&mut self, head: u8) -> Result<(), String> {
+        if !self.interleave || head >= 2 || self.notices.pending.is_some() {
+            return Err("unexpected downstream identity request".into());
+        }
+        // Use the existing Ella probe/fetch sequence, without the cold-start
+        // two-second blocking EDID wait or changing either stream's mode.
+        for sub in [0x20, 0x21] {
+            let message = kvino::get_edid_req_sub(self.inner_counter, sub, head)
+                .map_err(build_error("downstream identity check"))?;
+            if sub == 0x21 {
+                self.notices.pending = Some(self.inner_counter);
+            }
+            self.send_control(0x15, &message)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "revdi")]
+    pub(crate) fn monitor_identity(&mut self, expired: bool) -> Option<Vec<u8>> {
+        if expired || self.notices.edid.is_some() {
+            self.notices.pending = None;
+        }
+        self.notices.edid.take()
     }
 
     fn send_control(&mut self, id: u16, content: &[u8]) -> Result<Option<Vec<u8>>, String> {
@@ -1085,16 +1326,18 @@ impl ControlSession {
             content,
         )
         .map_err(|e| format!("seal control message {id:#06x}: {e}"))?;
-        self.dock
-            .write_ctrl_raw(&frame)
-            .map_err(|e| format!("send control message {id:#06x}: {e}"))?;
+        self.transfer(
+            self.dock
+                .write_ctrl_raw(&frame)
+                .map_err(|e| format!("send control message {id:#06x}: {e}")),
+        )?;
         self.wire_seq = self
             .wire_seq
             .wrapping_add(content.len().div_ceil(16) as u32);
         self.inner_counter = self.inner_counter.wrapping_add(1);
-        let reply = receive_optional(&self.dock, REPLY_TIMEOUT)?;
+        let reply = self.transfer(receive_optional(&self.dock, REPLY_TIMEOUT))?;
         if let Some(frame) = reply.as_ref() {
-            trace_control_reply(&self.keys, frame);
+            self.observe_reply(frame);
         }
         Ok(reply)
     }
@@ -1132,7 +1375,7 @@ impl ControlSession {
                 return Ok(None);
             }
             // An empty read is not the end of the answer: keep draining until the deadline.
-            reply = receive_optional(&self.dock, REPLY_TIMEOUT)?;
+            reply = self.transfer(receive_optional(&self.dock, REPLY_TIMEOUT))?;
         }
     }
 
@@ -1158,27 +1401,31 @@ impl ControlSession {
     /// ring descriptor unsealed, the decoder configuration sealed with the connector's own video
     /// key -- so it goes out as it is rather than through the control seal.
     fn send_plain_video(&self, head: u8, record: &[u8]) -> Result<(), String> {
-        self.dock
-            .write_ctrl_raw(record)
-            .map(|_| ())
-            .map_err(|e| format!("send head {head} stream prologue: {e}"))
+        self.transfer(
+            self.dock
+                .write_ctrl_raw(record)
+                .map(|_| ())
+                .map_err(|e| format!("send head {head} stream prologue: {e}")),
+        )
     }
 
     fn submit_video(&self, head: u8, frames: &[Vec<u8>]) -> Result<(), String> {
-        match self.dock.write_video_frame(usize::from(head), frames) {
-            Ok(_) => Ok(()),
-            // A dock that has just been opened can hold its video endpoints stalled for a second or
-            // two before it accepts anything on them, and answers a write in that window by not
-            // completing it. Offer the frame once more rather than tearing the session down: the
-            // stall clears itself, and rebuilding the session pays for a whole authentication to
-            // arrive back at the same endpoint.
-            Err(UsbError::Timeout) => self
-                .dock
-                .write_video_frame(usize::from(head), frames)
-                .map(|_| ())
-                .map_err(|e| format!("submit head {head} video: {e}")),
-            Err(e) => Err(format!("submit head {head} video: {e}")),
-        }
+        self.transfer(
+            match self.dock.write_video_frame(usize::from(head), frames) {
+                Ok(_) => Ok(()),
+                // A dock that has just been opened can hold its video endpoints stalled for a second or
+                // two before it accepts anything on them, and answers a write in that window by not
+                // completing it. Offer the frame once more rather than tearing the session down: the
+                // stall clears itself, and rebuilding the session pays for a whole authentication to
+                // arrive back at the same endpoint.
+                Err(UsbError::Timeout) if !self.interleave => self
+                    .dock
+                    .write_video_frame(usize::from(head), frames)
+                    .map(|_| ())
+                    .map_err(|e| format!("submit head {head} video: {e}")),
+                Err(e) => Err(format!("submit head {head} video: {e}")),
+            },
+        )
     }
 }
 
@@ -1853,17 +2100,149 @@ fn is_control_ack(keys: &SessionKeys, reply: &[u8]) -> bool {
     kvino::decode_in_lenient(&keys.control_key, &keys.control_nonce, reply).is_some()
 }
 
+#[derive(Default)]
+struct Downstream {
+    changed: bool,
+    pending: Option<u16>,
+    edid: Option<Vec<u8>>,
+}
+
+impl Downstream {
+    fn next_reply<T>(
+        &self,
+        mut queued: impl FnMut() -> Result<Option<T>, String>,
+        poll: impl FnOnce() -> Result<(), String>,
+    ) -> Result<Option<T>, String> {
+        let reply = queued()?;
+        if reply.is_some() || self.pending.is_none() || self.edid.is_some() {
+            return Ok(reply);
+        }
+        // Video transfers normally run libusb's callbacks. On a static lock
+        // screen the monitor check may expire before the next transfer.
+        // Poll once on an empty queue, then yield if nothing is ready.
+        poll()?;
+        queued()
+    }
+
+    fn observe(
+        &mut self,
+        header: Option<(u16, u16, u16)>,
+        parse: impl FnOnce() -> Option<Vec<u8>>,
+    ) {
+        match header {
+            Some((0x03, 0x82, _)) => self.changed = true,
+            Some((_, 0x21, echo)) if self.pending == Some(echo) && self.edid.is_none() => {
+                self.edid = parse();
+            }
+            _ => {}
+        }
+    }
+}
+
 fn trace_control_reply(keys: &SessionKeys, reply: &[u8]) {
+    if std::env::var_os("VINO_SUPERVISED").is_some() {
+        trace_decoded(
+            keys,
+            reply,
+            kvino::decode_in_lenient(&keys.control_key, &keys.control_nonce, reply),
+        );
+    }
+}
+
+fn trace_decoded(keys: &SessionKeys, reply: &[u8], header: Option<(u16, u16, u16)>) {
     if std::env::var_os("VINO_SUPERVISED").is_some() {
         eprintln!(
             "chimera-setup: rx {} bytes, authenticated header {:?}",
             reply.len(),
-            kvino::decode_in_lenient(&keys.control_key, &keys.control_nonce, reply),
+            header
         );
         if let Some(line) = kvino::dock_trace_line(&keys.control_key, &keys.control_nonce, reply) {
             eprintln!("chimera-dock: {line}");
         }
     }
+}
+
+#[test]
+fn idle_monitor_check_reaps_usb_completions_without_video_or_another_request() {
+    use std::cell::Cell;
+    // On resume the two synchronous reads picked up a change notification
+    // and an earlier status reply. Ella has only one posted read at a time.
+    let mut state = Downstream {
+        pending: Some(83),
+        ..Default::default()
+    };
+    for header in [(3, 130, 57856), (1017, 12, 81)] {
+        state.observe(Some(header), || panic!("unexpected EDID"));
+    }
+    let mut usb = [(68, 32, 82), (276, 33, 83)].into_iter();
+    let ready = Cell::new(None);
+    let mut polls = 0;
+    while let Some(header) = state
+        .next_reply(
+            || Ok(ready.take()),
+            || {
+                polls += 1;
+                ready.set(usb.next());
+                Ok(())
+            },
+        )
+        .unwrap()
+    {
+        state.observe(Some(header), || Some(vec![1]));
+    }
+    assert!(state.changed);
+    assert_eq!(state.edid, Some(vec![1]));
+    assert_eq!(polls, 2);
+}
+
+#[test]
+fn idle_monitor_poll_is_bounded_and_only_runs_for_an_unanswered_check() {
+    let mut state = Downstream::default();
+    let empty = || Ok(None::<u8>);
+    let unexpected = || panic!("unnecessary USB event poll");
+    assert_eq!(state.next_reply(empty, unexpected), Ok(None));
+    state.pending = Some(85);
+    assert_eq!(state.next_reply(|| Ok(Some(1)), unexpected), Ok(Some(1)));
+    let mut polls = 0;
+    assert_eq!(
+        state.next_reply(empty, || {
+            polls += 1;
+            Ok(())
+        }),
+        Ok(None)
+    );
+    assert_eq!(polls, 1);
+    assert_eq!(state.pending, Some(85));
+    assert!(state
+        .next_reply(empty, || Err("disconnected".into()))
+        .is_err());
+    state.observe(Some((276, 33, 83)), || panic!("stale EDID"));
+    state.observe(Some((276, 33, 85)), || Some(vec![2]));
+    assert_eq!(state.next_reply(empty, unexpected), Ok(None));
+    assert_eq!(state.edid, Some(vec![2]));
+}
+
+#[test]
+fn downstream_notices_are_coalesced_and_only_the_matching_edid_reply_is_accepted() {
+    let mut status = Downstream {
+        pending: Some(91),
+        ..Default::default()
+    };
+    for h in [
+        None,
+        Some((0x20, 0x25, 91)),
+        Some((276, 33, 90)),
+        Some((3, 130, 0)),
+        Some((3, 130, 35328)),
+    ] {
+        status.observe(h, || panic!("unrelated reply was parsed as an EDID"));
+    }
+    assert!(status.changed);
+    assert!(status.edid.is_none());
+    status.observe(Some((276, 33, 91)), || None);
+    status.observe(Some((276, 33, 91)), || Some(vec![2]));
+    status.observe(Some((276, 33, 91)), || panic!("duplicate"));
+    assert_eq!(status.edid, Some(vec![2]));
 }
 
 fn wait_until(start: Instant, duration: Duration) {
@@ -1974,6 +2353,35 @@ fn finish_ella_activation(
     Ok(())
 }
 
+fn while_session_active<T>(
+    end: Option<&OnceLock<Instant>>,
+    submit: impl FnOnce() -> T,
+) -> Option<T> {
+    if end.is_some_and(|signal| signal.get().is_some()) {
+        return None;
+    }
+    Some(submit())
+}
+
+/// A failed write can leave part of the *new* image on the dock. Reverting
+/// to the last successful image must still repaint every slot. Propagate the
+/// error so an uncertain byte stream cannot be continued by the other head.
+fn commit_delivery(
+    scanout: &mut crate::scanout::HeadScanout,
+    plan: &crate::scanout::Plan,
+    sequence: &mut u32,
+    delivery: Result<u32, String>,
+    interleave: bool,
+) -> Result<(), String> {
+    *sequence = delivery.inspect_err(|_| scanout.owe_keyframe())?;
+    if interleave {
+        scanout.presented_slot(plan);
+    } else {
+        scanout.presented(plan);
+    }
+    Ok(())
+}
+
 /// A complete frame only advances its ledger when every required presentation succeeds.
 fn deliver_presentations(
     count: u32,
@@ -1989,6 +2397,18 @@ fn deliver_presentations(
 #[cfg(test)]
 mod delivery_tests {
     use super::*;
+
+    #[test]
+    fn session_ending_during_encoding_discards_the_prepared_frame() {
+        let end = OnceLock::new();
+        assert_eq!(while_session_active(Some(&end), || 1), Some(1));
+        end.set(Instant::now()).unwrap();
+        assert_eq!(
+            while_session_active(Some(&end), || panic!("sent a late frame")),
+            None::<()>
+        );
+        assert_eq!(while_session_active(None, || 2), Some(2));
+    }
 
     #[test]
     fn ella_unblanks_after_two_successful_pictures_and_only_once() {
@@ -2332,6 +2752,41 @@ mod delivery_tests {
         assert!(scanout.owes_retransmission());
         assert_eq!(scanout.plan(64, 16, &rgb), crate::scanout::Plan::Keyframe);
     }
+    #[test]
+    fn uncertain_dual_write_requires_a_full_ring_even_if_the_desktop_reverts() {
+        use crate::scanout::{HeadScanout, Plan};
+        let profile = DockProfile::for_family(kvino::Family::Ella).unwrap();
+        let mut ledger = HeadScanout::new(profile);
+        let mut sequence = 7;
+        let old = vec![0; 128 * 16 * 3];
+        let mut changed = old.clone();
+        changed[0] = 1;
+        let first = ledger.plan(128, 16, &old);
+        ledger.presented(&first);
+        let delta = ledger.plan(128, 16, &changed);
+        assert!(matches!(delta, Plan::Damage(_)));
+        assert!(commit_delivery(
+            &mut ledger,
+            &delta,
+            &mut sequence,
+            Err("partial write".into()),
+            true
+        )
+        .is_err());
+        assert_eq!(sequence, 7);
+        for n in 0..3 {
+            let repair = ledger.plan(128, 16, &old);
+            if n == 0 {
+                assert_eq!(repair, Plan::Keyframe);
+            }
+            assert_ne!(repair, Plan::Idle);
+            let next = deliver_presentations(1, sequence, |_| Ok(()));
+            commit_delivery(&mut ledger, &repair, &mut sequence, next, true).unwrap();
+        }
+        assert_eq!(sequence, 10);
+        assert_eq!(ledger.plan(128, 16, &old), Plan::Idle);
+    }
+
     #[test]
     fn all_copies_advance_the_wrapping_sequence() {
         let mut sent = vec![];

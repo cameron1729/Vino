@@ -81,13 +81,21 @@ fn run_session() -> Result<(), String> {
     let mut next_presence = Instant::now() + PRESENCE_PERIOD;
     loop {
         for output in outputs.iter_mut().flatten() {
-            for event in output.card.events(Duration::ZERO) {
+            for event in output
+                .card
+                .try_events(Duration::ZERO, None)
+                .map_err(|e| e.to_string())?
+            {
                 handle_event(&mut session, output, event)?;
             }
             if !output.active {
                 continue;
             }
-            let Some(frame) = output.card.next_frame(frame_wait) else {
+            let Some(frame) = output
+                .card
+                .try_next_frame(frame_wait)
+                .map_err(|e| e.to_string())?
+            else {
                 // Nothing new to grab. Repeat the last surface while strips still owe a
                 // transmission, so a change made just before the desktop went still reaches every
                 // one of the dock's buffers instead of stranding in one of them.

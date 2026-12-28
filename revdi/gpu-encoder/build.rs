@@ -7,7 +7,7 @@ fn main() {
             .unwrap_or_default()
             .replace('\u{1f}', " ")
     );
-    for name in ["encode", "compare"] {
+    for name in ["encode", "compare", "copy_compare"] {
         let source = format!("shaders/{name}.comp");
         println!("cargo:rerun-if-changed={source}");
         let output = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join(format!("{name}.spv"));
