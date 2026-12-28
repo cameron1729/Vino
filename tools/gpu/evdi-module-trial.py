@@ -134,6 +134,8 @@ def exclusive(*, wait=False):
 
 
 def ensure_idle():
+    if Path('/run/vino-daily/current.json').exists():
+        raise RuntimeError('daily Vino handback still pending')
     units = command(['systemctl', 'list-units', '--all', '--no-legend',
                      'vino-trial-*', 'vino-recover-*', 'vino-module-*'], check=False).stdout
     if units.strip():

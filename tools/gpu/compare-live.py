@@ -61,7 +61,9 @@ def gpu_worker_arguments(settings):
     if capture == "direct" and settings["head"] != 0:
         raise ValueError("direct capture requires --head 0")
     arguments = ["--encoder", "gpu", "--source", "desktop", "--dock", settings["dock"],
-                 "--head", settings["head"], "--card", settings["card"], "--device", settings["device"]]
+                 "--head", settings["head"], "--card", settings["card"]]
+    if settings.get("device") is not None:
+        arguments += ["--device", settings["device"]]
     # Historical workers default to copied capture and EVDI cursors. Omitting both
     # flags preserves --binary support for workers predating these options.
     if capture == "direct":
@@ -208,12 +210,8 @@ def verify_power_source(expected):
 
 
 def target_layout(state, current):
-    saved = []
-    for output, mode, x, primary in ((state["panel"], state["panel"]["mode"], 0, True),
-                                      (state["target"], "1920x1080", int(state["panel"]["mode"].split("x")[0]), False)):
-        saved.append({**output, "mode": mode, "x": x, "y": 0, "primary": primary,
-                      "rate": state["panel"]["rate"] if primary else "60"})
-    return saved, trial.layout_arguments(saved, current)
+    saved = trial.display.trial_layout(state, state["target"])
+    return saved, trial.layout_arguments(saved, current, managed=state["managed"], changes_only=True)
 
 
 def verify_layout(state):
@@ -223,7 +221,7 @@ def verify_layout(state):
         raise RuntimeError("comparison requires only the laptop and Dell enabled")
     for old in wanted:
         new = trial.match_output(old, current)
-        if any(new[k] != old[k] for k in ("mode", "x", "y", "primary")) or abs(float(new["rate"] or 0) - float(old["rate"])) > .1:
+        if not trial.display.same_mode(old, new):
             raise RuntimeError("comparison display geometry or refresh changed")
 
 
@@ -260,7 +258,7 @@ def prepare_inputs(args):
 
 
 def preflight(args):
-    worker_arguments = gpu_worker_arguments(vars(args))
+    gpu_worker_arguments(vars(args))  # Validate the capture mode before reading inputs.
     manifest = json.loads((args.inputs / "manifest.json").read_text())
     for name in ("live-replay", *(f"{case}.bgrx" for case in CASES)):
         if digest(args.inputs / name) != manifest["files"].get(name):
@@ -273,9 +271,10 @@ def preflight(args):
     state["evdi_module"] = evdi_state()
     if state["evdi_module"]["copy_batch_rows"] not in (None, 0):
         raise RuntimeError("Start the comparison with EVDI batching disabled")
-    targets = [o for o in state["outputs"] if o["connected"] and o["edid"].startswith("00ffffffffffff0010ac")]
+    targets = [o for o in state["monitors"] if o["edid"].startswith("00ffffffffffff0010ac")]
     if len(targets) != 1 or not state["panel"]["rate"]:
         raise RuntimeError("expected one Dell and an active laptop panel with a known refresh rate")
+    args.device = trial.check_worker(state, [args.binary, *gpu_worker_arguments(vars(args))])
     state.update(target=targets[0], expected_monitor_edid=targets[0]["edid"],
                  processes={n: process_counter(one_pid(n)) for n in ("Xorg", "kwin_x11")},
                  compositor_active=trial.compositor_active(state), power_source=power_source(),
@@ -287,14 +286,13 @@ def preflight(args):
     state["settings"]["cursor"] = "client" if args.capture == "direct" else "evdi"
     if not state["power_source"]:
         raise RuntimeError("no system external-power inputs found; power consistency cannot be checked")
-    trial.command([args.binary, "--check", *worker_arguments], timeout=25)
     driver_pid()
     service_cpu()
     state["versions"] = trial.command(["dpkg-query", "-W", "displaylink-driver", "evdi"]).stdout
     state["kernel"] = trial.command(["uname", "-r"]).stdout.strip()
     state["official_sha256"] = digest("/usr/lib/displaylink-driver/DisplayLinkManager")
     state["harness_sha256"] = {p.name: digest(p) for p in (
-        Path(__file__), HERE / "live-trial.py", HERE / "comparison-monitor.py")}
+        Path(__file__), HERE / "live-trial.py", HERE / "display_state.py", HERE / "comparison-monitor.py")}
     return state
 
 
@@ -385,13 +383,15 @@ class JsonReader:
     def event(self, expected, timeout, tick):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            tick()
+            # Once the replay has finished, take the final CPU counters before
+            # spending another sampling interval scanning the process table.
             if b"\n" in self.buffer:
                 line, self.buffer = self.buffer.split(b"\n", 1)
                 event = json.loads(line)
                 if event.get("event") != expected:
                     raise RuntimeError(f"replay expected {expected}, got {event}")
                 return event
+            tick()
             if self.selector.select(.1):
                 chunk = os.read(self.process.stdout.fileno(), 8192)
                 if not chunk:
@@ -629,6 +629,12 @@ class Coordinator:
 
     def official(self):
         self.stop_gpu()
+        if self.state["takeover"]:
+            trial.verify_block(self.state)
+            if self.state["mask_added"]:
+                trial.wait_for_release(self.state)
+        else:
+            trial.verify_original(self.state)
         if self.state.get("evdi_copy"):
             # Keep the official baseline on the original row-copy path. Record
             # reset intent before writing; the independent recovery also resets it.
@@ -640,18 +646,17 @@ class Coordinator:
         # Write ahead, including the very first official-only layout change.
         self.state["takeover"] = True
         trial.save(self.directory / "state.json", self.state)
-        mask = Path("/run/systemd/system") / trial.SERVICE
-        if mask.is_symlink() and os.readlink(mask) == "/dev/null" and self.state["mask_added"]:
-            trial.command(["systemctl", "unmask", "--runtime", trial.SERVICE])
-        elif mask.exists() or mask.is_symlink():
-            raise RuntimeError("unexpected service override")
+        trial.unmask_service(self.directory, self.state)
         trial.command(["systemctl", "start", trial.SERVICE], timeout=15)
         deadline = time.monotonic() + 18
         while True:
             self.tick()
             try:
-                _, arguments = target_layout(self.state, trial.outputs(self.state))
-                trial.desktop_command(self.state, arguments)
+                _, arguments = target_layout(self.state, trial.official_outputs(self.state))
+                if arguments:
+                    if not trial.same_session(self.state):
+                        raise RuntimeError("desktop session ended during comparison")
+                    trial.desktop_command(self.state, arguments)
                 verify_layout(self.state)
                 return driver_pid()
             except RuntimeError:
@@ -672,8 +677,8 @@ class Coordinator:
         self.state = json.loads((self.directory / "state.json").read_text())
         trial.save(block_dir / "state.json", self.state)
         os.chmod(block_dir / "state.json", 0o600)
-        shutil.copyfile(self.directory / "helper.py", block_dir / "helper.py")
-        os.chmod(block_dir / "helper.py", 0o700)
+        trial.stage_helper(block_dir)
+        trial.stage_selection(block_dir, self.state)
         self.channel = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
         self.channel.bind(str(block_dir / "notify.sock"))
         self.channel.setblocking(False)
@@ -693,13 +698,11 @@ class Coordinator:
         return self.gpu.pid
 
     def counters(self, pids, backend):
-        cgroups = monitor.cgroup_snapshot()
         begin = time.monotonic()
         result = dict(processes={name: process_counter(pid) for name, pid in pids.items()}, system_cpu_seconds=system_cpu())
         if backend == "official":
             result["official_service_cpu_seconds"] = service_cpu()
         result["monotonic_s"] = (begin + time.monotonic()) / 2
-        result["cgroups"] = cgroups
         return result
 
     def replay(self, block_dir, block, case, pid):
@@ -724,6 +727,9 @@ class Coordinator:
                         screen_guard=self.guard.ready["pid"])
             process.stdin.write(b"g")
             reader.event("warm", self.settings["warmup"] + 8, self.tick)
+            # The cgroup walk has its own clock and can take tens of milliseconds
+            # in power saver. Keep both walks outside the driver CPU interval.
+            initial_groups = monitor.cgroup_snapshot()
             process_samples.append(monitor.process_snapshot())
             samples.append(power_sample(self.state["sensor"]))
             before = self.counters(pids, block["backend"])
@@ -740,6 +746,9 @@ class Coordinator:
             after = self.counters(pids, block["backend"])
             samples.append(power_sample(self.state["sensor"]))
             process_samples.append(monitor.process_snapshot())
+            before["cgroups"] = initial_groups
+            after["cgroups"] = monitor.cgroup_snapshot()
+            self.tick()
             elapsed = after["monotonic_s"] - before["monotonic_s"]
             result.update(cpu_interval_seconds=elapsed,
                           evdi=verify_evdi(self.state),
@@ -920,7 +929,9 @@ def launch(args):
         raise RuntimeError("run needs sudo with DISPLAY and XAUTHORITY preserved")
     lock = open("/run/lock/vino-live-trial.lock", "w")
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    if trial.command(["systemctl", "list-units", "--all", "--no-legend", "vino-trial-*", "vino-recover-*", "vino-module-*"], check=False).stdout.strip():
+    if Path("/run/vino-daily/current.json").exists():
+        raise RuntimeError("daily Vino handback still pending")
+    if trial.command(["systemctl", "list-units", "--all", "--no-legend", "vino-trial-*", "vino-recover-*", "vino-module-*"]).stdout.strip():
         raise RuntimeError("an earlier trial/recovery is still active")
     state = preflight(args)
     if os.statvfs("/var/tmp").f_flag & os.ST_NOEXEC:
@@ -929,7 +940,7 @@ def launch(args):
     os.chmod(directory, 0o755)
     payload = directory / "payload"
     payload.mkdir()
-    shutil.copyfile(HERE / "live-trial.py", directory / "helper.py")
+    trial.stage_helper(directory)
     shutil.copyfile(__file__, directory / "comparison.py")
     shutil.copyfile(HERE / "comparison-monitor.py", directory / "comparison-monitor.py")
     shutil.copyfile(args.binary, payload / "worker")
@@ -946,8 +957,9 @@ def launch(args):
             raise RuntimeError("staged input checksum mismatch")
     if digest(payload / "worker") != state["inputs"]["gpu_binary_sha256"]:
         raise RuntimeError("staged GPU binary checksum mismatch")
-    trial.save(directory / "state.json", state)
-    os.chmod(directory / "state.json", 0o600)
+    state["gpu_check_args"] = [str(payload / "worker"), *gpu_worker_arguments(state["settings"])]
+    trial.check_worker(state, state["gpu_check_args"])
+    trial.save_snapshot(directory, state)
     print(f"Comparison logs: {directory}\nDell only, BenQ temporarily off; Ctrl+C restores the original layout", flush=True)
     bound = runtime_bound(state["settings"])
     interrupted = False
@@ -970,8 +982,7 @@ def launch(args):
     for message in messages:
         print(message, flush=True)
     print(json.dumps(outcome, indent=2), flush=True)
-    if not outcome["restored"]:
-        raise RuntimeError(f"restoration needs attention; inspect {directory}/recovery.json")
+    trial.require_recovery(outcome, directory)
     report = json.loads((directory / "measurements.json").read_text()) if (directory / "measurements.json").exists() else {}
     if interrupted:
         print("Stopped and restored; partial results are not a completed comparison")
@@ -999,7 +1010,7 @@ def self_test():
     for case in ("normal", "early-exit", "startup-hang", "crash", "hang", "runtime-limit", "interrupt"):
         directory = Path(tempfile.mkdtemp(prefix="vino-compare-test-"))
         shutil.copyfile(__file__, directory / "comparison.py")
-        shutil.copyfile(HERE / "live-trial.py", directory / "helper.py")
+        trial.stage_helper(directory)
         shutil.copyfile(HERE / "comparison-monitor.py", directory / "comparison-monitor.py")
         trial.save(directory / "state.json", dict(mock=True, takeover=False, recovery_delay=3))
         trial.command(unit_command(directory, 3, user=True, mock=case))
@@ -1046,10 +1057,10 @@ def main():
                         help="maximum outside-CPU spread across a matched power pair (default .10 cores)")
     parser.add_argument("--max-temperature-delta", type=float, default=5,
                         help="maximum starting AMD-temperature spread across a power pair (default 5 C)")
-    parser.add_argument("--dock", default="8-1.2")
+    parser.add_argument("--dock", help="physical Ella port, auto-detected by default")
     parser.add_argument("--head", type=int, choices=(0, 1), default=0)
-    parser.add_argument("--card", type=int, default=0)
-    parser.add_argument("--device", type=int, default=0)
+    parser.add_argument("--card", type=int, help="EVDI card currently assigned to the Dell")
+    parser.add_argument("--device", type=int, help="Vulkan index, defaults to the unique integrated Radeon")
     args = parser.parse_args()
     try:
         gpu_worker_arguments(vars(args))
@@ -1069,7 +1080,7 @@ def main():
         prepare_inputs(args)
     elif args.action == "preflight":
         state = preflight(args)
-        print(json.dumps(dict(target=state["target"]["name"], sensor=state["sensor"],
+        print(json.dumps(dict(discovery=trial.discovery_report(state), target=state["target"]["name"], sensor=state["sensor"],
                               blocks=plan(args.pairs, args.compare_evdi_rows, args.gpu_evdi_rows), input_fps=args.input_fps,
                               capture_storage=args.capture, cursor_mode="client" if args.capture == "direct" else "evdi",
                               screen_lock_check=state["screen_lock_check"],

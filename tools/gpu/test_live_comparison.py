@@ -21,6 +21,20 @@ trial = comparison.trial
 
 
 class MeasurementTests(unittest.TestCase):
+    def test_completed_replay_takes_priority_over_another_process_scan(self):
+        reader = comparison.JsonReader.__new__(comparison.JsonReader)
+        reader.buffer = b'{"event":"done"}\n'
+        sample = Mock()
+        self.assertEqual(reader.event("done", 2, sample), {"event": "done"})
+        sample.assert_not_called()
+
+    def test_driver_cpu_timing_excludes_the_cgroup_walk(self):
+        coordinator = comparison.Coordinator.__new__(comparison.Coordinator)
+        with patch.object(comparison.monitor, "cgroup_snapshot") as walk:
+            counters = coordinator.counters({"driver": os.getpid()}, "gpu")
+        walk.assert_not_called()
+        self.assertIn("driver", counters["processes"])
+
     def test_power_samples_include_optional_device_activity_and_clock(self):
         with tempfile.TemporaryDirectory() as directory:
             device = Path(directory)
@@ -91,8 +105,8 @@ class MeasurementTests(unittest.TestCase):
         panel = dict(name="eDP", connected=True, mode="1920x1200", edid="panel", x=960, y=1080, primary=True, rate="60.00")
         dell = dict(name="DVI-old", connected=True, mode="1920x1080", edid="dell", x=1920, y=0, primary=False, rate="60.00")
         benq = dict(dell, name="DVI-benq", edid="benq", x=0)
-        state = dict(panel=panel, target=dell)
-        wanted, args = comparison.target_layout(state, [panel, dict(dell, name="DVI-new"), benq])
+        state = dict(panel=panel, target=dell, managed=[panel, dell, benq], outputs=[panel, dell, benq])
+        wanted, args = comparison.target_layout(state, [panel, dict(dell, name="DVI-new", x=0), benq])
         self.assertEqual([(o["x"], o["y"]) for o in wanted], [(0, 0), (1920, 0)])
         self.assertIn("DVI-new", args)
         self.assertEqual(args[-3:], ["--output", "DVI-benq", "--off"])
@@ -123,8 +137,10 @@ class MeasurementTests(unittest.TestCase):
             (directory / "payload").mkdir()
             (directory / "comparison.py").touch(mode=0o700)
             state = dict(mock=False, takeover=False, mask_added=False, dock="mock", bindings={}, uid=os.getuid(), gid=os.getgid())
+            state.update(compositor_restore_pending=False, evdi_copy_restore_pending=False)
+            trial.save(directory / "original.json", state)
             trial.save(directory / "state.json", state)
-            with patch.object(trial, "interface_bindings", return_value={}), patch.object(trial.os, "chown"):
+            with patch.object(trial, "recover_devices"), patch.object(trial.os, "chown"):
                 trial.recover(directory)
             self.assertTrue((directory / "payload").stat().st_mode & 0o111)
             self.assertEqual((directory / "comparison.py").stat().st_mode & 0o777, 0o700)
@@ -158,6 +174,7 @@ class EvdiConditionTests(unittest.TestCase):
         coordinator.stop_gpu = Mock()
         coordinator.tick = Mock()
         coordinator.pause = Mock()
+        self.enterContext(patch.object(trial, "verify_block"))
         return coordinator
 
     def test_official_service_starts_only_after_recorded_batch_reset(self):
@@ -183,7 +200,7 @@ class EvdiConditionTests(unittest.TestCase):
                  patch.object(comparison, "verify_evdi", side_effect=lambda state: operations.append("verified")), \
                  patch.object(Path, "exists", return_value=False), patch.object(Path, "is_symlink", return_value=False), \
                  patch.object(trial, "command", side_effect=command), patch.object(trial, "outputs", return_value=[]), \
-                 patch.object(trial, "desktop_command"), patch.object(comparison, "target_layout", return_value=([], [])), \
+                 patch.object(trial, "official_outputs"), patch.object(comparison, "target_layout", return_value=([], [])), \
                  patch.object(comparison, "verify_layout"), patch.object(comparison, "driver_pid", return_value=123):
                 self.assertEqual(coordinator.official(), 123)
             self.assertEqual(operations, ["reset", "verified", "official-start"])
@@ -235,7 +252,10 @@ class CaptureSelectionTests(unittest.TestCase):
             "live-replay", "idle.bgrx", "scroll.bgrx", "motion.bgrx")},
             gpu_binary_sha256="digest", player_source_sha256="digest")
         trial.save(directory / "manifest.json", manifest)
+        args.dock, args.card, args.device = "2-1", 3, 0
         state = dict(panel=dict(name="eDP", mode="1920x1200", rate="60"),
+                     dock=args.dock, identity=dict(instance=2), selected=dict(card=3, inode=9, connector="card3-DVI-I-2"),
+                     monitors=[dict(name="Dell", connected=True, edid="00ffffffffffff0010ac")],
                      outputs=[dict(name="Dell", connected=True, edid="00ffffffffffff0010ac")],
                      evdi_copy=dict(rows=0, previous=0, srcversion="candidate"))
         with ExitStack() as stack:
@@ -252,10 +272,11 @@ class CaptureSelectionTests(unittest.TestCase):
                     (comparison, "driver_pid", 123),
                     (comparison, "service_cpu", 0)):
                 stack.enter_context(patch.object(owner, name, return_value=value))
-            command = stack.enter_context(patch.object(trial, "command", return_value=Mock(stdout="mock")))
+            command = stack.enter_context(patch.object(trial, "command", return_value=Mock(stdout=json.dumps(
+                dict(preflight="ok", selection_abi=1, gpu=dict(index=0, device_uuid="test"))))))
             state = comparison.preflight(args)
         check = next(call.args[0] for call in command.call_args_list if "--check" in call.args[0])
-        return state, list(map(str, check[2:]))
+        return state, list(map(str, check[1:-1]))
 
     def start_arguments(self, directory, state):
         block = directory / "block"
