@@ -1,0 +1,44 @@
+{
+  "kernel": "7.0.0-44-generic",
+  "source": "/usr/src/evdi-1.15.1",
+  "shared_capture_abi": 2,
+  "loaded_evdi_srcversion": "12258322BFFCAAE41410871",
+  "installed_module": "/lib/modules/7.0.0-44-generic/updates/dkms/evdi.ko",
+  "installed_evdi_srcversion": "12258322BFFCAAE41410871",
+  "source_painter_sha256": "452eb54fb44f7a69eb7db760a393e362a240a2595a25ca50a8f7b89297bf00ee",
+  "patched_painter_sha256": "04a3b137532ce1ca19b3bb7e104f21e9f570a9110e342b2db615e904b09d323d",
+  "correctness": {
+    "passed": true,
+    "checks": 69,
+    "shared_capture_abi": 2,
+    "scope": "Actual ioctls with simulated kernel primitives. GPU synchronisation untested."
+  },
+  "modules": {
+    "original": {
+      "relative_path": "before/evdi.ko",
+      "sha256": "40832a1cf1ac45d14d920a1a910c36c7f1e47705ede6553dd441a8ba9278cb9f",
+      "name": "evdi",
+      "vermagic": "7.0.0-44-generic SMP preempt mod_unload modversions",
+      "srcversion": "12258322BFFCAAE41410871"
+    },
+    "candidate": {
+      "relative_path": "after/evdi.ko",
+      "sha256": "36898b2bf1b4230daa1ba2cdb86dbabf34be38ef911f928e5e3392e7f724a27e",
+      "name": "evdi",
+      "vermagic": "7.0.0-44-generic SMP preempt mod_unload modversions",
+      "srcversion": "325B3E6F728B1837DC1F897"
+    }
+  },
+  "scope": "Isolated build and host fault-injection checks only; no module installed or loaded",
+  "runtime_validation": "Pending: real producer fences, Vulkan import, mode/close races and display recovery",
+  "producer_scope": "Experimental amdgpu-imported linear XRGB8888 with implicit-sync GPU writes and separate cursor; CPU mmap or explicit-sync writers unsupported",
+  "tool_sha256": {
+    "prepare-evdi-shared.py": "5d73f9e050565af0ea2c2c4a2ef39877413e79bce47950ef424b3e7743d855e8",
+    "evdi-copy-batching.patch": "d2f1af9f87bf2317f0fbdb524b57317a5eb595ee14ae8530ea15f8069b9671ca",
+    "evdi-shared-capture.patch": "8f5d218db66f9e7b3fc3f1fcece215deb8fb8905fe32615cf733123df5e071ba",
+    "evdi-shared-capture.h": "86ced52f2e59b71693976d4b369a4ece4b8111ee0b154cfb495722eeef918c56",
+    "evdi-shared-capture-test.c": "94756da34c10fab090ba8f538fdb2cda69ab05fe3e77e3e9e0b7fe044d67e8ec"
+  },
+  "rebuilt_original_matches_loaded_srcversion": true,
+  "rebuilt_original_matches_installed_srcversion": true
+}

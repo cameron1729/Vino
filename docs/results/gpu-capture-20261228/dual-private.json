@@ -1,0 +1,100 @@
+{
+  "date": "2026-12-28",
+  "device": "AMD Radeon 780M Graphics (RADV PHOENIX)",
+  "kernel": "7.0.0-44-generic",
+  "scope": "Two concurrent private 1920x1080 XRGB8888 buffers. Calling thread CPU and elapsed time per full copy. Excludes EVDI, Xorg, USB, producer work, pool bookkeeping and other driver threads.",
+  "method": "Each pair reads the same GPU-filled AMDGPU GTT allocation in alternating order. Both paths write into the same native capture pool. GPU includes ready fence export, lookup, submission and completion. Vulkan validation uses separate untimed cases.",
+  "build": "Cargo release with live feature and RUSTFLAGS=-C target-cpu=native",
+  "test": "gpu::shared_capture::benchmark::dual_shared_benchmark",
+  "source_sha256": {
+    "revdi/gpu-encoder/src/gpu/shared_capture.rs": "9d4972c82a198cd8c5295549c8ba50fee35b1b9b34dcd2001cd55a8b0e0102e8",
+    "revdi/gpu-encoder/src/gpu/shared_capture/amdgpu.rs": "07e57b242354bffe6ae1898bb05e7e867aef300a9c99ea1db1387dc855d73328",
+    "revdi/gpu-encoder/src/gpu/shared_capture/benchmark.rs": "d8d8edf23a749c18666760147607f273e260a6ccbc59ad7d48870578d36c769e",
+    "revdi/gpu-encoder/src/gpu/shared_capture/sync_probe.rs": "69a699c206c147488a26a9993e97ee0ab886b6a601f5bd991c7bd83ce0843416",
+    "revdi/chimera/src/capture_pool.rs": "fc5ac5fe76ccb741829a5e463c538796f290a478ef77d6e509c8ae4731b80ec9",
+    "revdi/gpu-encoder/src/gpu.rs": "0d2ccd3863eda925dfc5760219411ce9981f46ee08bc7ff1373020bf24eed9fa",
+    "revdi/gpu-encoder/src/live.rs": "d43a4b65ac4d2385daaab0e1342c13fb0c285d4ea410ed89e899bc968a7f4341",
+    "tools/gpu/live-trial.py": "eb5ddfc94d7fc2841e764081f5a9cde30955cbf9fb1b93213adfdaf42b52b2df"
+  },
+  "worker_sha256": "45d35e2d3bd94e0f2e3a813408bbaeb2810a1bd90683275ead0767f39297c900",
+  "samples": [
+    {
+      "bytes_per_frame": 8294400,
+      "cpu_copy_only": {
+        "thread_cpu_ms": 1.08,
+        "wall_ms": 1.079
+      },
+      "cpu_with_dma_buf_sync": {
+        "thread_cpu_ms": 1.088,
+        "wall_ms": 1.087
+      },
+      "gpu_with_fence_export": {
+        "thread_cpu_ms": 0.118,
+        "wall_ms": 0.509
+      },
+      "heads": 2,
+      "native_comparisons": 8,
+      "native_encodes": 10,
+      "samples_per_head": 64,
+      "validation_errors": 0,
+      "warmup_per_head": 8
+    },
+    {
+      "bytes_per_frame": 8294400,
+      "cpu_copy_only": {
+        "thread_cpu_ms": 0.958,
+        "wall_ms": 0.957
+      },
+      "cpu_with_dma_buf_sync": {
+        "thread_cpu_ms": 0.966,
+        "wall_ms": 0.965
+      },
+      "gpu_with_fence_export": {
+        "thread_cpu_ms": 0.087,
+        "wall_ms": 0.601
+      },
+      "heads": 2,
+      "native_comparisons": 8,
+      "native_encodes": 10,
+      "samples_per_head": 64,
+      "validation_errors": 0,
+      "warmup_per_head": 8
+    },
+    {
+      "bytes_per_frame": 8294400,
+      "cpu_copy_only": {
+        "thread_cpu_ms": 0.979,
+        "wall_ms": 0.978
+      },
+      "cpu_with_dma_buf_sync": {
+        "thread_cpu_ms": 0.988,
+        "wall_ms": 0.995
+      },
+      "gpu_with_fence_export": {
+        "thread_cpu_ms": 0.098,
+        "wall_ms": 0.58
+      },
+      "heads": 2,
+      "native_comparisons": 8,
+      "native_encodes": 10,
+      "samples_per_head": 64,
+      "validation_errors": 0,
+      "warmup_per_head": 8
+    }
+  ],
+  "mean_per_frame": {
+    "cpu_copy_only": {
+      "thread_cpu_ms": 1.0057,
+      "wall_ms": 1.0047
+    },
+    "cpu_with_dma_buf_sync": {
+      "thread_cpu_ms": 1.014,
+      "wall_ms": 1.0157
+    },
+    "gpu_with_fence_export": {
+      "thread_cpu_ms": 0.101,
+      "wall_ms": 0.5633
+    },
+    "cpu_time_saved_percent_vs_copy_only": 90.0
+  }
+}

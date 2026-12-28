@@ -1,0 +1,4 @@
+# Keep generated benchmark tables out of the default GitHub code review.
+docs/gpu-*.json linguist-generated=true
+docs/gpu-windows-shaders.csv linguist-generated=true
+docs/results/**/*.json linguist-generated=true

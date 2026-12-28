@@ -1,0 +1,790 @@
+{
+  "source_run": "vino-compare-xua6u47v",
+  "status": "Completed and restored; repeatable workload-dependent CPU differences, no established power saving",
+  "started": "2026-10-20T22:46:26.990723+08:00",
+  "finished": "2026-10-20T22:56:52.930044+08:00",
+  "duration_seconds": 625.9393208026886,
+  "samples": 12,
+  "qualified_power_pairs": 0,
+  "checks": {
+    "cpu_power_activity_thermal_recomputed": true,
+    "raw_archive_hashes_verified": true,
+    "source_versions_match_prepared_build": true,
+    "guard_events": 626,
+    "guard_invalid_events": 0,
+    "both_vino_workers_exited_cleanly": true,
+    "desktop_recovery_verified": true,
+    "cgroup_deltas_recomputed": true,
+    "cron_service_max_cpu_percent": 0.021127743164409574,
+    "input_pacing_warnings": 0,
+    "vino_throughput_warnings": 0,
+    "vino_idle_video_bytes": 0
+  },
+  "per_sample": [
+    {
+      "block": "block-00",
+      "case": "idle",
+      "condition": "official-evdi-0",
+      "repeat": 0,
+      "driver_cpu_percent": 1.9938634680003533,
+      "display_stack_cpu_percent": 2.893350746797537,
+      "system_cpu_percent": 63.96353982619563,
+      "amd_reported_watts": 9.085156412062597,
+      "background_cpu_cores": 0.5773875471348271,
+      "cgroup_cpu_cores_inclusive": {
+        "total": 0.6393364072504125,
+        "system": 0.06463158019418193,
+        "user": 0.5664464597170473,
+        "cron": 3.4315596859854577e-06,
+        "terminal": 0.34729823089501644,
+        "browser": 0.1637963217318646
+      },
+      "starting_amd_temperature_c": 46.0,
+      "background_cpu_cores_observed": 0.32333760736072553,
+      "unattributed_background_cpu_cores": 0.25404993977410156,
+      "sampler_cpu_percent": 3.131548303960448,
+      "gpu_busy_percent": 0.04124608784726467,
+      "cpu_temperature_c": 51.24835246793225,
+      "thinkpad_fan1_rpm": 1959.409101651842,
+      "thinkpad_fan2_rpm": 1959.409101651842,
+      "changed_updates": null
+    },
+    {
+      "block": "block-00",
+      "case": "scroll",
+      "condition": "official-evdi-0",
+      "repeat": 0,
+      "driver_cpu_percent": 43.38108381543216,
+      "display_stack_cpu_percent": 52.508621331534734,
+      "system_cpu_percent": 100.40291267756231,
+      "amd_reported_watts": 10.39152780178476,
+      "background_cpu_cores": 0.42664278973662256,
+      "cgroup_cpu_cores_inclusive": {
+        "total": 1.0041481815780113,
+        "system": 0.5423678811136707,
+        "user": 0.4714420242897544,
+        "cron": 5.830131182038012e-06,
+        "terminal": 0.2410397059850697,
+        "browser": 0.14773081617791495
+      },
+      "starting_amd_temperature_c": 48.0,
+      "background_cpu_cores_observed": 0.30303814811328866,
+      "unattributed_background_cpu_cores": 0.1236046416233339,
+      "sampler_cpu_percent": 3.297905890854569,
+      "gpu_busy_percent": 5.32419229748827,
+      "cpu_temperature_c": 53.428629648748405,
+      "thinkpad_fan1_rpm": 1960.8921683862752,
+      "thinkpad_fan2_rpm": 1960.8921683862752,
+      "changed_updates": null
+    },
+    {
+      "block": "block-00",
+      "case": "motion",
+      "condition": "official-evdi-0",
+      "repeat": 0,
+      "driver_cpu_percent": 23.266433748906643,
+      "display_stack_cpu_percent": 32.46043404341407,
+      "system_cpu_percent": 82.54613307826403,
+      "amd_reported_watts": 8.847355870107227,
+      "background_cpu_cores": 0.4465590900584743,
+      "cgroup_cpu_cores_inclusive": {
+        "total": 0.8260926412192591,
+        "system": 0.343830171304432,
+        "user": 0.4723176430957772,
+        "cron": 0.0,
+        "terminal": 0.2594681129619699,
+        "browser": 0.12875901597513337
+      },
+      "starting_amd_temperature_c": 49.0,
+      "background_cpu_cores_observed": 0.29337357245960144,
+      "unattributed_background_cpu_cores": 0.15318551759887283,
+      "sampler_cpu_percent": 3.3644711222653756,
+      "gpu_busy_percent": 4.919786782838376,
+      "cpu_temperature_c": 52.755319505189355,
+      "thinkpad_fan1_rpm": 1962.0274964069483,
+      "thinkpad_fan2_rpm": 1962.0274964069483,
+      "changed_updates": null
+    },
+    {
+      "block": "block-01",
+      "case": "idle",
+      "condition": "gpu-evdi-128",
+      "repeat": 0,
+      "driver_cpu_percent": 0.8661461337553096,
+      "display_stack_cpu_percent": 1.6656656418371643,
+      "system_cpu_percent": 51.96876802562883,
+      "amd_reported_watts": 7.475790141526273,
+      "background_cpu_cores": 0.4700508441295414,
+      "cgroup_cpu_cores_inclusive": {
+        "total": 0.5188547265075623,
+        "system": 0.05443033948247706,
+        "user": 0.46693657140394573,
+        "cron": 3.5314368163429843e-06,
+        "terminal": 0.24430438376402644,
+        "browser": 0.1734903750746421
+      },
+      "starting_amd_temperature_c": 48.0,
+      "background_cpu_cores_observed": 0.3270199718422665,
+      "unattributed_background_cpu_cores": 0.1430308722872749,
+      "sampler_cpu_percent": 3.131451406653812,
+      "gpu_busy_percent": 0.0,
+      "cpu_temperature_c": 51.594411771669684,
+      "thinkpad_fan1_rpm": 1962.1471123149288,
+      "thinkpad_fan2_rpm": 1962.1471123149288,
+      "changed_updates": 0
+    },
+    {
+      "block": "block-01",
+      "case": "scroll",
+      "condition": "gpu-evdi-128",
+      "repeat": 0,
+      "driver_cpu_percent": 29.784530617381566,
+      "display_stack_cpu_percent": 36.947477018653444,
+      "system_cpu_percent": 105.21202202451107,
+      "amd_reported_watts": 11.894389826020504,
+      "background_cpu_cores": 0.6270076803370694,
+      "cgroup_cpu_cores_inclusive": {
+        "total": 1.0522499326621366,
+        "system": 0.40764603493931295,
+        "user": 0.641954749233471,
+        "cron": 0.0,
+        "terminal": 0.37651267667634114,
+        "browser": 0.17356590114912912
+      },
+      "starting_amd_temperature_c": 46.0,
+      "background_cpu_cores_observed": 0.3572867719215402,
+      "unattributed_background_cpu_cores": 0.26972090841552926,
+      "sampler_cpu_percent": 3.264970917789032,
+      "gpu_busy_percent": 19.105737528954734,
+      "cpu_temperature_c": 53.43900223605832,
+      "thinkpad_fan1_rpm": 1964.460970996962,
+      "thinkpad_fan2_rpm": 1964.460970996962,
+      "changed_updates": 600
+    },
+    {
+      "block": "block-01",
+      "case": "motion",
+      "condition": "gpu-evdi-128",
+      "repeat": 0,
+      "driver_cpu_percent": 25.520446491352445,
+      "display_stack_cpu_percent": 32.68349609401675,
+      "system_cpu_percent": 92.41999812845133,
+      "amd_reported_watts": 9.789460757225063,
+      "background_cpu_cores": 0.5423927792076204,
+      "cgroup_cpu_cores_inclusive": {
+        "total": 0.9233620387681135,
+        "system": 0.3629732676210273,
+        "user": 0.553706015436004,
+        "cron": 0.0,
+        "terminal": 0.3136557398512946,
+        "browser": 0.16799122202286768
+      },
+      "starting_amd_temperature_c": 48.0,
+      "background_cpu_cores_observed": 0.3363330891882435,
+      "unattributed_background_cpu_cores": 0.2060596900193769,
+      "sampler_cpu_percent": 3.3649674877631806,
+      "gpu_busy_percent": 16.972924021235595,
+      "cpu_temperature_c": 51.85862429708171,
+      "thinkpad_fan1_rpm": 1964.403586238745,
+      "thinkpad_fan2_rpm": 1964.403586238745,
+      "changed_updates": 600
+    },
+    {
+      "block": "block-02",
+      "case": "scroll",
+      "condition": "gpu-evdi-128",
+      "repeat": 1,
+      "driver_cpu_percent": 30.216955450390802,
+      "display_stack_cpu_percent": 37.61294675136838,
+      "system_cpu_percent": 104.01029208019759,
+      "amd_reported_watts": 11.493405338905403,
+      "background_cpu_cores": 0.6093364004342225,
+      "cgroup_cpu_cores_inclusive": {
+        "total": 1.0402603663498482,
+        "system": 0.4110528002557853,
+        "user": 0.6190969109910683,
+        "cron": 0.0,
+        "terminal": 0.3822794930337914,
+        "browser": 0.16241018327202383
+      },
+      "starting_amd_temperature_c": 48.0,
+      "background_cpu_cores_observed": 0.33132787922806034,
+      "unattributed_background_cpu_cores": 0.2780085212061622,
+      "sampler_cpu_percent": 3.231581784661419,
+      "gpu_busy_percent": 19.144914886970305,
+      "cpu_temperature_c": 53.2639767518578,
+      "thinkpad_fan1_rpm": 1965.1465867631925,
+      "thinkpad_fan2_rpm": 1965.1465867631925,
+      "changed_updates": 599
+    },
+    {
+      "block": "block-02",
+      "case": "motion",
+      "condition": "gpu-evdi-128",
+      "repeat": 1,
+      "driver_cpu_percent": 25.62004879486598,
+      "display_stack_cpu_percent": 32.71636920228649,
+      "system_cpu_percent": 84.7227361323455,
+      "amd_reported_watts": 9.368907475257814,
+      "background_cpu_cores": 0.4654253337692764,
+      "cgroup_cpu_cores_inclusive": {
+        "total": 0.8480389122764725,
+        "system": 0.36124228787207985,
+        "user": 0.4724394995382379,
+        "cron": 3.6648188728770974e-06,
+        "terminal": 0.25639723882312127,
+        "browser": 0.14119721286645306
+      },
+      "starting_amd_temperature_c": 48.0,
+      "background_cpu_cores_observed": 0.3053891196406877,
+      "unattributed_background_cpu_cores": 0.1600362141285887,
+      "sampler_cpu_percent": 3.431553999832509,
+      "gpu_busy_percent": 16.619765176540803,
+      "cpu_temperature_c": 52.24369052128026,
+      "thinkpad_fan1_rpm": 1965.2305986664203,
+      "thinkpad_fan2_rpm": 1965.2305986664203,
+      "changed_updates": 600
+    },
+    {
+      "block": "block-02",
+      "case": "idle",
+      "condition": "gpu-evdi-128",
+      "repeat": 1,
+      "driver_cpu_percent": 1.3993301490779786,
+      "display_stack_cpu_percent": 2.532121222140931,
+      "system_cpu_percent": 49.67622029121347,
+      "amd_reported_watts": 7.39896129353594,
+      "background_cpu_cores": 0.43878995387890574,
+      "cgroup_cpu_cores_inclusive": {
+        "total": 0.4958939367388471,
+        "system": 0.06005760673151866,
+        "user": 0.4388093614149412,
+        "cron": 4.564462985447772e-06,
+        "terminal": 0.2475012168913947,
+        "browser": 0.13514692345398133
+      },
+      "starting_amd_temperature_c": 49.0,
+      "background_cpu_cores_observed": 0.2977452581855945,
+      "unattributed_background_cpu_cores": 0.14104469569331124,
+      "sampler_cpu_percent": 3.09851675867268,
+      "gpu_busy_percent": 0.18114722477538936,
+      "cpu_temperature_c": 51.6946317757478,
+      "thinkpad_fan1_rpm": 1965.14755490659,
+      "thinkpad_fan2_rpm": 1965.14755490659,
+      "changed_updates": 0
+    },
+    {
+      "block": "block-03",
+      "case": "scroll",
+      "condition": "official-evdi-0",
+      "repeat": 1,
+      "driver_cpu_percent": 43.43305899948777,
+      "display_stack_cpu_percent": 52.593573178396014,
+      "system_cpu_percent": 97.10145029611715,
+      "amd_reported_watts": 10.343798840604814,
+      "background_cpu_cores": 0.3917812341362907,
+      "cgroup_cpu_cores_inclusive": {
+        "total": 0.9711033038526501,
+        "system": 0.5437842363269227,
+        "user": 0.4406403395048557,
+        "cron": 0.00021127743164409574,
+        "terminal": 0.24135718229015252,
+        "browser": 0.11279153330340605
+      },
+      "starting_amd_temperature_c": 49.0,
+      "background_cpu_cores_observed": 0.2694309720288463,
+      "unattributed_background_cpu_cores": 0.12235026210744437,
+      "sampler_cpu_percent": 3.3310960650575434,
+      "gpu_busy_percent": 5.1560532448582075,
+      "cpu_temperature_c": 53.598255356175926,
+      "thinkpad_fan1_rpm": 1965.8149867517384,
+      "thinkpad_fan2_rpm": 1965.8149867517384,
+      "changed_updates": null
+    },
+    {
+      "block": "block-03",
+      "case": "motion",
+      "condition": "official-evdi-0",
+      "repeat": 1,
+      "driver_cpu_percent": 23.469654760832775,
+      "display_stack_cpu_percent": 32.63087799638006,
+      "system_cpu_percent": 91.77880005004508,
+      "amd_reported_watts": 9.99586823801546,
+      "background_cpu_cores": 0.5391769642464341,
+      "cgroup_cpu_cores_inclusive": {
+        "total": 0.917613978158739,
+        "system": 0.343914809338885,
+        "user": 0.5776163607116144,
+        "cron": 2.931779544798771e-06,
+        "terminal": 0.3641056484277338,
+        "browser": 0.1286106469723296
+      },
+      "starting_amd_temperature_c": 48.0,
+      "background_cpu_cores_observed": 0.2907371746181754,
+      "unattributed_background_cpu_cores": 0.24843978962825874,
+      "sampler_cpu_percent": 3.264726825758704,
+      "gpu_busy_percent": 4.867453144301586,
+      "cpu_temperature_c": 52.985509472410634,
+      "thinkpad_fan1_rpm": 1966.5849074513253,
+      "thinkpad_fan2_rpm": 1966.5849074513253,
+      "changed_updates": null
+    },
+    {
+      "block": "block-03",
+      "case": "idle",
+      "condition": "official-evdi-0",
+      "repeat": 1,
+      "driver_cpu_percent": 1.4854176924345062,
+      "display_stack_cpu_percent": 2.2183091247829743,
+      "system_cpu_percent": 50.9692677945232,
+      "amd_reported_watts": 7.139661844233151,
+      "background_cpu_cores": 0.4538632073032223,
+      "cgroup_cpu_cores_inclusive": {
+        "total": 0.5099197972733768,
+        "system": 0.06144720120932058,
+        "user": 0.44799569144530355,
+        "cron": 0.0,
+        "terminal": 0.25130907144032905,
+        "browser": 0.1456139845988474
+      },
+      "starting_amd_temperature_c": 46.0,
+      "background_cpu_cores_observed": 0.3037156190799929,
+      "unattributed_background_cpu_cores": 0.15014758822322943,
+      "sampler_cpu_percent": 3.0648187170936145,
+      "gpu_busy_percent": 0.04199110152494294,
+      "cpu_temperature_c": 49.84547489523942,
+      "thinkpad_fan1_rpm": 1967.0393459339828,
+      "thinkpad_fan2_rpm": 1967.0393459339828,
+      "changed_updates": null
+    }
+  ],
+  "summary": [
+    {
+      "case": "idle",
+      "observations": {
+        "official-evdi-0": {
+          "driver_cpu_percent": {
+            "mean": 1.7396405802174297,
+            "min": 1.4854176924345062,
+            "max": 1.9938634680003533
+          },
+          "display_stack_cpu_percent": {
+            "mean": 2.5558299357902556,
+            "min": 2.2183091247829743,
+            "max": 2.893350746797537
+          },
+          "amd_reported_watts": {
+            "mean": 8.112409128147874,
+            "min": 7.139661844233151,
+            "max": 9.085156412062597
+          },
+          "background_cpu_cores": {
+            "mean": 0.5156253772190247,
+            "min": 0.4538632073032223,
+            "max": 0.5773875471348271
+          },
+          "system_cpu_percent": {
+            "mean": 57.46640381035941,
+            "min": 50.9692677945232,
+            "max": 63.96353982619563
+          },
+          "gpu_busy_percent": {
+            "mean": 0.04161859468610381,
+            "min": 0.04124608784726467,
+            "max": 0.04199110152494294
+          },
+          "cpu_temperature_c": {
+            "mean": 50.546913681585835,
+            "min": 49.84547489523942,
+            "max": 51.24835246793225
+          },
+          "thinkpad_fan1_rpm": {
+            "mean": 1963.2242237929124,
+            "min": 1959.409101651842,
+            "max": 1967.0393459339828
+          }
+        },
+        "gpu-evdi-128": {
+          "driver_cpu_percent": {
+            "mean": 1.132738141416644,
+            "min": 0.8661461337553096,
+            "max": 1.3993301490779786
+          },
+          "display_stack_cpu_percent": {
+            "mean": 2.0988934319890475,
+            "min": 1.6656656418371643,
+            "max": 2.532121222140931
+          },
+          "amd_reported_watts": {
+            "mean": 7.437375717531107,
+            "min": 7.39896129353594,
+            "max": 7.475790141526273
+          },
+          "background_cpu_cores": {
+            "mean": 0.4544203990042236,
+            "min": 0.43878995387890574,
+            "max": 0.4700508441295414
+          },
+          "system_cpu_percent": {
+            "mean": 50.82249415842115,
+            "min": 49.67622029121347,
+            "max": 51.96876802562883
+          },
+          "gpu_busy_percent": {
+            "mean": 0.09057361238769468,
+            "min": 0.0,
+            "max": 0.18114722477538936
+          },
+          "cpu_temperature_c": {
+            "mean": 51.644521773708746,
+            "min": 51.594411771669684,
+            "max": 51.6946317757478
+          },
+          "thinkpad_fan1_rpm": {
+            "mean": 1963.6473336107592,
+            "min": 1962.1471123149288,
+            "max": 1965.14755490659
+          }
+        }
+      },
+      "vino_driver_cpu_reduction_percent": 34.88665680154068
+    },
+    {
+      "case": "scroll",
+      "observations": {
+        "official-evdi-0": {
+          "driver_cpu_percent": {
+            "mean": 43.407071407459966,
+            "min": 43.38108381543216,
+            "max": 43.43305899948777
+          },
+          "display_stack_cpu_percent": {
+            "mean": 52.55109725496537,
+            "min": 52.508621331534734,
+            "max": 52.593573178396014
+          },
+          "amd_reported_watts": {
+            "mean": 10.367663321194787,
+            "min": 10.343798840604814,
+            "max": 10.39152780178476
+          },
+          "background_cpu_cores": {
+            "mean": 0.4092120119364566,
+            "min": 0.3917812341362907,
+            "max": 0.42664278973662256
+          },
+          "system_cpu_percent": {
+            "mean": 98.75218148683973,
+            "min": 97.10145029611715,
+            "max": 100.40291267756231
+          },
+          "gpu_busy_percent": {
+            "mean": 5.2401227711732385,
+            "min": 5.1560532448582075,
+            "max": 5.32419229748827
+          },
+          "cpu_temperature_c": {
+            "mean": 53.51344250246217,
+            "min": 53.428629648748405,
+            "max": 53.598255356175926
+          },
+          "thinkpad_fan1_rpm": {
+            "mean": 1963.3535775690068,
+            "min": 1960.8921683862752,
+            "max": 1965.8149867517384
+          }
+        },
+        "gpu-evdi-128": {
+          "driver_cpu_percent": {
+            "mean": 30.000743033886184,
+            "min": 29.784530617381566,
+            "max": 30.216955450390802
+          },
+          "display_stack_cpu_percent": {
+            "mean": 37.280211885010914,
+            "min": 36.947477018653444,
+            "max": 37.61294675136838
+          },
+          "amd_reported_watts": {
+            "mean": 11.693897582462952,
+            "min": 11.493405338905403,
+            "max": 11.894389826020504
+          },
+          "background_cpu_cores": {
+            "mean": 0.618172040385646,
+            "min": 0.6093364004342225,
+            "max": 0.6270076803370694
+          },
+          "system_cpu_percent": {
+            "mean": 104.61115705235433,
+            "min": 104.01029208019759,
+            "max": 105.21202202451107
+          },
+          "gpu_busy_percent": {
+            "mean": 19.12532620796252,
+            "min": 19.105737528954734,
+            "max": 19.144914886970305
+          },
+          "cpu_temperature_c": {
+            "mean": 53.351489493958056,
+            "min": 53.2639767518578,
+            "max": 53.43900223605832
+          },
+          "thinkpad_fan1_rpm": {
+            "mean": 1964.8037788800773,
+            "min": 1964.460970996962,
+            "max": 1965.1465867631925
+          }
+        }
+      },
+      "vino_driver_cpu_reduction_percent": 30.88512525466015
+    },
+    {
+      "case": "motion",
+      "observations": {
+        "official-evdi-0": {
+          "driver_cpu_percent": {
+            "mean": 23.36804425486971,
+            "min": 23.266433748906643,
+            "max": 23.469654760832775
+          },
+          "display_stack_cpu_percent": {
+            "mean": 32.545656019897066,
+            "min": 32.46043404341407,
+            "max": 32.63087799638006
+          },
+          "amd_reported_watts": {
+            "mean": 9.421612054061343,
+            "min": 8.847355870107227,
+            "max": 9.99586823801546
+          },
+          "background_cpu_cores": {
+            "mean": 0.4928680271524542,
+            "min": 0.4465590900584743,
+            "max": 0.5391769642464341
+          },
+          "system_cpu_percent": {
+            "mean": 87.16246656415456,
+            "min": 82.54613307826403,
+            "max": 91.77880005004508
+          },
+          "gpu_busy_percent": {
+            "mean": 4.89361996356998,
+            "min": 4.867453144301586,
+            "max": 4.919786782838376
+          },
+          "cpu_temperature_c": {
+            "mean": 52.870414488799995,
+            "min": 52.755319505189355,
+            "max": 52.985509472410634
+          },
+          "thinkpad_fan1_rpm": {
+            "mean": 1964.306201929137,
+            "min": 1962.0274964069483,
+            "max": 1966.5849074513253
+          }
+        },
+        "gpu-evdi-128": {
+          "driver_cpu_percent": {
+            "mean": 25.570247643109212,
+            "min": 25.520446491352445,
+            "max": 25.62004879486598
+          },
+          "display_stack_cpu_percent": {
+            "mean": 32.699932648151616,
+            "min": 32.68349609401675,
+            "max": 32.71636920228649
+          },
+          "amd_reported_watts": {
+            "mean": 9.57918411624144,
+            "min": 9.368907475257814,
+            "max": 9.789460757225063
+          },
+          "background_cpu_cores": {
+            "mean": 0.5039090564884484,
+            "min": 0.4654253337692764,
+            "max": 0.5423927792076204
+          },
+          "system_cpu_percent": {
+            "mean": 88.57136713039841,
+            "min": 84.7227361323455,
+            "max": 92.41999812845133
+          },
+          "gpu_busy_percent": {
+            "mean": 16.796344598888197,
+            "min": 16.619765176540803,
+            "max": 16.972924021235595
+          },
+          "cpu_temperature_c": {
+            "mean": 52.05115740918099,
+            "min": 51.85862429708171,
+            "max": 52.24369052128026
+          },
+          "thinkpad_fan1_rpm": {
+            "mean": 1964.8170924525825,
+            "min": 1964.403586238745,
+            "max": 1965.2305986664203
+          }
+        }
+      },
+      "vino_driver_cpu_reduction_percent": -9.4239952827057
+    }
+  ],
+  "power_assessment": {
+    "criteria": {
+      "max_background_cpu_cores": 0.25,
+      "max_background_spread_cores": 0.1,
+      "max_starting_temperature_spread_c": 5,
+      "minimum_matched_repetitions": 2
+    },
+    "cases": [
+      {
+        "case": "idle",
+        "repetitions": [
+          {
+            "repeat": 0,
+            "included": false,
+            "reasons": [
+              "official-evdi-0: outside CPU 0.58 cores exceeds 0.25",
+              "gpu-evdi-128: outside CPU 0.47 cores exceeds 0.25",
+              "background CPU spread (cores) 0.107 exceeds 0.100"
+            ],
+            "samples": [
+              {
+                "block": "block-00",
+                "condition": "official-evdi-0"
+              },
+              {
+                "block": "block-01",
+                "condition": "gpu-evdi-128"
+              }
+            ]
+          },
+          {
+            "repeat": 1,
+            "included": false,
+            "reasons": [
+              "gpu-evdi-128: outside CPU 0.44 cores exceeds 0.25",
+              "official-evdi-0: outside CPU 0.45 cores exceeds 0.25"
+            ],
+            "samples": [
+              {
+                "block": "block-02",
+                "condition": "gpu-evdi-128"
+              },
+              {
+                "block": "block-03",
+                "condition": "official-evdi-0"
+              }
+            ]
+          }
+        ],
+        "retained_pairs": 0,
+        "repeated_comparison_available": false,
+        "matched_observations": []
+      },
+      {
+        "case": "scroll",
+        "repetitions": [
+          {
+            "repeat": 0,
+            "included": false,
+            "reasons": [
+              "official-evdi-0: outside CPU 0.43 cores exceeds 0.25",
+              "gpu-evdi-128: outside CPU 0.63 cores exceeds 0.25",
+              "background CPU spread (cores) 0.200 exceeds 0.100"
+            ],
+            "samples": [
+              {
+                "block": "block-00",
+                "condition": "official-evdi-0"
+              },
+              {
+                "block": "block-01",
+                "condition": "gpu-evdi-128"
+              }
+            ]
+          },
+          {
+            "repeat": 1,
+            "included": false,
+            "reasons": [
+              "gpu-evdi-128: outside CPU 0.61 cores exceeds 0.25",
+              "official-evdi-0: outside CPU 0.39 cores exceeds 0.25",
+              "background CPU spread (cores) 0.218 exceeds 0.100"
+            ],
+            "samples": [
+              {
+                "block": "block-02",
+                "condition": "gpu-evdi-128"
+              },
+              {
+                "block": "block-03",
+                "condition": "official-evdi-0"
+              }
+            ]
+          }
+        ],
+        "retained_pairs": 0,
+        "repeated_comparison_available": false,
+        "matched_observations": []
+      },
+      {
+        "case": "motion",
+        "repetitions": [
+          {
+            "repeat": 0,
+            "included": false,
+            "reasons": [
+              "official-evdi-0: outside CPU 0.45 cores exceeds 0.25",
+              "gpu-evdi-128: outside CPU 0.54 cores exceeds 0.25"
+            ],
+            "samples": [
+              {
+                "block": "block-00",
+                "condition": "official-evdi-0"
+              },
+              {
+                "block": "block-01",
+                "condition": "gpu-evdi-128"
+              }
+            ]
+          },
+          {
+            "repeat": 1,
+            "included": false,
+            "reasons": [
+              "gpu-evdi-128: outside CPU 0.47 cores exceeds 0.25",
+              "official-evdi-0: outside CPU 0.54 cores exceeds 0.25"
+            ],
+            "samples": [
+              {
+                "block": "block-02",
+                "condition": "gpu-evdi-128"
+              },
+              {
+                "block": "block-03",
+                "condition": "official-evdi-0"
+              }
+            ]
+          }
+        ],
+        "retained_pairs": 0,
+        "repeated_comparison_available": false,
+        "matched_observations": []
+      }
+    ],
+    "all_cases_repeated": false,
+    "note": "Predeclared diagnostic screens, not proof of equal output, thermal equilibrium or isolated driver power. All observations remain in the raw summary. No background watts are subtracted."
+  },
+  "background_evidence": "The selected per-sample cgroup totals include CPU time for short-lived processes. Inclusive rows overlap and must not be summed.",
+  "limitations": [
+    "Observed CPU differences are from noisy samples and do not establish power/heat savings",
+    "This compares official normal copying with Vino plus EVDI batching, not GPU encoding alone",
+    "Cgroup totals retain short-lived CPU; browser/terminal activity persists and varies by condition. Correlation does not establish that this is independent noise or driver-induced work",
+    "AMD PPT is not whole-laptop/wall power; thermal/fan readings are not controlled steady-state outcomes",
+    "Matched 20 Hz synthetic input does not prove equal codec quality or physical 60 FPS output",
+    "These fixed diagnostic thresholds excluded all power pairs; that is not proof of a failed run or that raw observations contain no information"
+  ],
+  "analyzer_sha256": "fda3a235c3ee5f12349e924cd1b33ce8823bb18336fe48fa05b557a113a58b92"
+}
