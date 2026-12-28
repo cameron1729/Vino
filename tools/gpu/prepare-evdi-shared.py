@@ -82,6 +82,8 @@ def main():
     run('correctness', [output / 'shared-capture-test'],
         env={**os.environ, 'ASAN_OPTIONS': 'detect_leaks=1'})
     correctness = json.loads((output / 'correctness.log').read_text())
+    if not correctness.get('passed') or correctness.get('shared_capture_abi') != 2:
+        raise RuntimeError('Expected passing original DMA-buf capture ABI 2 checks')
     kernel = Path('/lib/modules') / args.kernel / 'build'
     for phase in ('before', 'after'):
         run(f'build-{phase}', ['make', '-C', kernel, f'M={output / phase}',
@@ -96,7 +98,7 @@ def main():
     report = {
         'kernel': args.kernel,
         'source': str(source),
-        'shared_capture_abi': 1,
+        'shared_capture_abi': correctness['shared_capture_abi'],
         'loaded_evdi_srcversion': loaded.read_text().strip() if loaded.exists() else None,
         'installed_module': str(installed),
         'installed_evdi_srcversion': modinfo('srcversion', installed),

@@ -9,8 +9,15 @@
 #include <libdrm/drm.h>
 #endif
 
-/* Experimental Vino ABI: not an upstream EVDI interface. */
-#define DRM_EVDI_SHARED_CAPTURE_VERSION 1
+/* Experimental Vino ABI 2. Only the privileged connected painter may
+ * acquire the original AMDGPU DMA-buf. The file can be writable and
+ * must remain private. The token bounds flip acknowledgement only.
+ * Wait for ready_fence_fd, use an implicitly synchronised GPU copy on
+ * the same reservation, then RELEASE before publishing the snapshot.
+ * A failed RELEASE invalidates the snapshot. Closing the descriptors
+ * or expiring the token does not cancel or complete a GPU operation.
+ */
+#define DRM_EVDI_SHARED_CAPTURE_VERSION 2
 #define DRM_EVDI_ACQUIRE_FRAME 0x05
 #define DRM_EVDI_RELEASE_FRAME 0x06
 
